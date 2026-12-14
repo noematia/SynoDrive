@@ -88,6 +88,11 @@ Antes, compila el programa de prueba:
 %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /codepage:65001 /out:tests\MountTest.exe /r:"C:\Program Files (x86)\WinFsp\bin\winfsp-msil.dll" /r:System.Security.dll /r:System.Core.dll /r:System.Xml.dll tests\MountTest.cs src\SynoFs.cs
 ```
 
+Hay dos baterías más, con los mismos parámetros:
+
+- `tests\stress.ps1`: nombres con caracteres especiales (`#`, `%`, `&`, emoji…), árboles completos con `robocopy` en ambos sentidos, sobrescrituras, renombrados (también solo de mayúsculas) y escrituras simultáneas.
+- `tests\outage.ps1`: cortes de conexión a mitad de una copia y de una lectura. Comprueba que el programa recibe un error pronto, que no se queda colgado y que la unidad se recupera sola cuando vuelve el servidor.
+
 ### Medir el rendimiento
 
 `tests\bench.ps1` mide lectura y listados. Con `-LatencyMs 15` añade un "ping" de 30 ms mediante `tests\LagProxy.cs`, para simular un NAS al que se accede por Internet o VPN:

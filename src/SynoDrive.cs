@@ -19,8 +19,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Monta el WebDAV de un Synology como unidad de Windows")]
 [assembly: AssemblyProduct("SynoDrive")]
 [assembly: AssemblyCopyright("Licencia MIT")]
-[assembly: AssemblyVersion("3.3.0.0")]
-[assembly: AssemblyFileVersion("3.3.0.0")]
+[assembly: AssemblyVersion("3.3.1.0")]
+[assembly: AssemblyFileVersion("3.3.1.0")]
 
 namespace SynoDrive
 {
@@ -806,6 +806,26 @@ namespace SynoDrive
         public static string ExePath { get { return Path.Combine(Dir, "SynoDrive.exe"); } }
         static string StartMenuLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "SynoDrive.lnk"); } }
 
+        static bool InnoInstalled
+        {
+            get
+            {
+                const string key = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\{8C5E2F3A-6B1D-4E7A-9C2F-5D3B1A7E4F90}_is1";
+                foreach (var hive in new[] { RegistryHive.LocalMachine, RegistryHive.CurrentUser })
+                    foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+                    {
+                        try
+                        {
+                            using (var b = RegistryKey.OpenBaseKey(hive, view))
+                            using (var k = b.OpenSubKey(key))
+                                if (k != null) return true;
+                        }
+                        catch { }
+                    }
+                return false;
+            }
+        }
+
         static bool RunningInstalled
         {
             get { return string.Equals(Path.GetFullPath(Application.ExecutablePath), Path.GetFullPath(ExePath), StringComparison.OrdinalIgnoreCase); }
@@ -816,6 +836,8 @@ namespace SynoDrive
         {
             // Instalado con el asistente (Inno Setup): él gestiona accesos y desinstalación.
             if (File.Exists(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "unins000.exe"))) return false;
+            // Ya hay una instalación hecha con el asistente: no crear una segunda copia; este .exe se usa tal cual.
+            if (InnoInstalled) return false;
             if (RunningInstalled) { try { Register(); } catch { } return false; }
             try
             {

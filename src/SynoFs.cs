@@ -316,6 +316,7 @@ namespace SynoDrive
         {
             var r = Req("GET", Url(path, false));
             if (off > 0) r.AddRange(off);
+            r.ReadWriteTimeout = 60000;   // si la red se corta a mitad de lectura, el programa recibe el error en 1 min, no en 5
             req = r;
             try
             {
@@ -471,6 +472,7 @@ namespace SynoDrive
         public bool Local;        // el temporal tiene el contenido completo y actual
         public bool Dirty;        // hay cambios que no están en el NAS
         public bool NotOnServer;  // recién creado, aún no existe en el NAS
+        public bool Tried;        // se empezó alguna subida (puede haber quedado un trozo en el NAS si se cortó)
 
         // subida en directo (copias secuenciales o casi)
         public enum Up { None, Active, Done, Broken }
@@ -812,7 +814,12 @@ namespace SynoDrive
         static int Run(Func<int> f)
         {
             try { return f(); }
-            catch (DavException ex) { Log.W("ERROR " + ex.Message); return ex.Status; }
+            catch (DavException ex)
+            {
+                // "no existe" es una respuesta normal (Windows pregunta por muchas rutas que no existen): no es un error
+                if (ex.Status != STATUS_OBJECT_NAME_NOT_FOUND && ex.Status != STATUS_OBJECT_PATH_NOT_FOUND) Log.W("ERROR " + ex.Message);
+                return ex.Status;
+            }
             catch (IOException ex) { Log.W("ERROR E/S local: " + ex.Message); return STATUS_IO_DEVICE_ERROR; }
         }
 
@@ -1004,6 +1011,7 @@ namespace SynoDrive
             {
                 if (!(n.Fresh && n.Expected > 0)) { n.Stream = Node.Up.Broken; return; }
                 Log.W("Subida directa (" + n.Expected + " bytes): " + n.Path);
+                n.Tried = true;
                 n.Req = dav.BeginPut(n.Path, n.Expected, out n.Body);
                 n.Stream = Node.Up.Active;
             }
@@ -1075,6 +1083,7 @@ namespace SynoDrive
             EnsureLocal(n);
             Log.W("Subiendo (" + n.Size + " bytes): " + n.Path);
             n.Temp.Position = 0;
+            n.Tried = true;
             dav.Put(n.Path, n.Temp, n.Size);
             n.Dirty = false; n.NotOnServer = false; n.Fresh = false;
             n.Stream = Node.Up.None; n.Expected = -1; n.Contig = 0; n.Sent = 0; n.Pending.Clear();
@@ -1216,6 +1225,7 @@ namespace SynoDrive
                     {
                         ResetStream(n);
                         if (!n.NotOnServer) dav.Delete(n.Path, n.IsDir);
+                        else if (n.Tried) { try { dav.Delete(n.Path, false); } catch (DavException) { } }   // limpia un posible trozo de una subida cortada
                         n.Deleted = true; n.Dirty = false;
                     }
                     Invalidate(n.Path);
@@ -1437,9 +1447,23 @@ namespace SynoDrive
                 {
                     if (n.Stream == Node.Up.Active) BreakStream(n, "renombrado");
                     if (n.Dirty) Commit(n); // primero al NAS, luego se mueve
-                    var target = Stat(newFileName);
-                    if (target != null && !replaceIfExists) return STATUS_OBJECT_NAME_COLLISION;
-                    dav.Move(fileName, newFileName, n.IsDir, replaceIfExists);
+                    if (fileName.Equals(newFileName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Solo cambian mayúsculas/minúsculas ("b.txt" -> "B.TXT"): no es una colisión consigo mismo.
+                        if (fileName == newFileName) return STATUS_SUCCESS;
+                        // Se pasa por un nombre intermedio: en servidores que no distinguen mayúsculas, mover un archivo
+                        // "encima de sí mismo" podría borrarlo.
+                        string tmp = fileName + ".synodrive-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                        dav.Move(fileName, tmp, n.IsDir, false);
+                        try { dav.Move(tmp, newFileName, n.IsDir, false); }
+                        catch { try { dav.Move(tmp, fileName, n.IsDir, false); } catch { } throw; }
+                    }
+                    else
+                    {
+                        var target = Stat(newFileName);
+                        if (target != null && !replaceIfExists) return STATUS_OBJECT_NAME_COLLISION;
+                        dav.Move(fileName, newFileName, n.IsDir, replaceIfExists);
+                    }
                     Log.W("Renombrado: " + fileName + " -> " + newFileName);
                 }
                 Invalidate(fileName);
