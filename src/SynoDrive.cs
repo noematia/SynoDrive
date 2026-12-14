@@ -19,8 +19,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Monta el WebDAV de un Synology como unidad de Windows")]
 [assembly: AssemblyProduct("SynoDrive")]
 [assembly: AssemblyCopyright("Licencia MIT")]
-[assembly: AssemblyVersion("3.1.0.0")]
-[assembly: AssemblyFileVersion("3.1.0.0")]
+[assembly: AssemblyVersion("3.2.0.0")]
+[assembly: AssemblyFileVersion("3.2.0.0")]
 
 namespace SynoDrive
 {
@@ -713,6 +713,8 @@ namespace SynoDrive
         // Devuelve true si este proceso debe terminar (porque se ha lanzado la copia instalada).
         public static bool InstallIfNeeded()
         {
+            // Instalado con el asistente (Inno Setup): él gestiona accesos y desinstalación.
+            if (File.Exists(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "unins000.exe"))) return false;
             if (RunningInstalled) { try { Register(); } catch { } return false; }
             try
             {

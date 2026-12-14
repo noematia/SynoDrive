@@ -27,14 +27,22 @@ SynoDrive monta una carpeta WebDAV —por ejemplo la de un Synology— como una 
 
 ## Instalación y uso
 
-1. Descarga `SynoDrive.exe` de [Releases](../../releases) y ábrelo.
-   - Se instala solo, sin pedir permisos de administrador: se copia a `%LOCALAPPDATA%\Programs\SynoDrive`, crea un acceso en el menú Inicio y aparece en *Configuración → Aplicaciones instaladas*, desde donde se puede desinstalar.
-   - Para actualizar, abre el `.exe` de una versión más nueva.
+1. Descarga de [Releases](../../releases) una de estas dos opciones:
+   - **`SynoDrive-Setup-<versión>.exe` (recomendado):** instalador con asistente. Permite instalar para todos los usuarios (en `Program Files`) o solo para ti, e incluye el driver WinFsp.
+   - **`SynoDrive.exe`:** sin asistente. Al abrirlo se instala solo para tu usuario, sin pedir permisos de administrador: se copia a `%LOCALAPPDATA%\Programs\SynoDrive` y crea su acceso en el menú Inicio.
+
+   Para actualizar, abre la versión nueva: conserva tu configuración.
 2. Rellena el servidor (`https://tunas.synology.me:5006`), el usuario y la contraseña, y elige una letra de unidad. La carpeta por defecto es `/home`, tu carpeta personal en el Synology; déjala vacía para ver todas las carpetas compartidas.
 3. Elige si quieres **recordar la contraseña**. Si la recuerdas, se guarda cifrada; si no, SynoDrive te la pedirá cada vez que conecte.
 4. Pulsa **Probar conexión** y luego **Guardar y conectar**.
 
 La configuración se guarda en `%LOCALAPPDATA%\SynoDrive\config.xml` y el registro de actividad en `%LOCALAPPDATA%\SynoDrive\synodrive.log`.
+
+### Desinstalar
+
+*Configuración → Aplicaciones → Aplicaciones instaladas → SynoDrive → Desinstalar* (o *Panel de control → Programas*). Si SynoDrive está abierto, pide cerrarlo primero, y pregunta si quieres borrar también tu configuración guardada.
+
+El driver WinFsp no se quita, porque pueden usarlo otros programas. Si no lo quieres, desinstálalo aparte desde la misma lista.
 
 ### Modo portable
 
@@ -85,7 +93,11 @@ GitHub Actions (`.github/workflows/build.yml`) compila el programa en cada cambi
 1. Sube la versión en `src/SynoDrive.cs` (`AssemblyVersion` y `AssemblyFileVersion`) y en `assets/app.manifest`.
 2. Crea y sube la etiqueta: `git tag v3.2.0` y luego `git push origin v3.2.0`.
 
-El flujo comprueba que la etiqueta coincide con la versión del programa y crea la release con `SynoDrive.exe` y su hash SHA-256.
+El flujo comprueba que la etiqueta coincide con la versión del programa, genera el instalador con [Inno Setup](https://jrsoftware.org/isinfo.php) (`installer/SynoDrive.iss`), **lo prueba instalando y desinstalando en silencio**, y crea la release con el instalador, `SynoDrive.exe` y sus hashes SHA-256.
+
+### Firma de código
+
+El proyecto está preparado para la firma gratuita de [SignPath Foundation](https://signpath.org): consulta la [política de firma](CODE_SIGNING.md) y [cómo solicitarla](docs/solicitud-signpath.md). Los pasos de firma de GitHub Actions se activan solos al configurar las credenciales de SignPath.
 
 ## Estructura
 
@@ -95,6 +107,9 @@ El flujo comprueba que la etiqueta coincide con la versión del programa y crea 
 | `src/SynoFs.cs` | Cliente WebDAV y sistema de archivos sobre WinFsp |
 | `assets/icon.ico` | Icono (generado con `tools/make-icon.ps1`) |
 | `assets/app.manifest` | Manifiesto: nitidez con escalado de pantalla (DPI) |
+| `installer/SynoDrive.iss` | Instalador con asistente (Inno Setup) |
+| `.github/workflows/build.yml` | Compilación, instalador, pruebas, firma y releases |
+| `.signpath/` | Configuración de la firma de código con SignPath |
 | `tests/` | Herramienta de montaje sin interfaz y pruebas de extremo a extremo |
 
 ## Limitaciones conocidas
@@ -102,6 +117,10 @@ El flujo comprueba que la etiqueta coincide con la versión del programa y crea 
 - Las fechas de modificación las pone el servidor al subir: WebDAV no permite fijarlas.
 - Los permisos de Windows (ACL) no se trasladan al NAS: valen los permisos de tu usuario en el NAS.
 - Sin conexión, la unidad no está disponible: no hay modo offline, por diseño.
+
+## Privacidad
+
+SynoDrive no tiene telemetría, anuncios ni comprobación de actualizaciones. Solo se conecta al servidor WebDAV que configuras y, si pulsas *Instalar* en el aviso de WinFsp, a GitHub para descargarlo. Más detalle en la [política de firma](CODE_SIGNING.md#privacy-policy).
 
 ## Licencia
 
