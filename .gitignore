@@ -4,3 +4,4 @@ obj/
 *.pdb
 *.log
 tests/work/
+bin/data/

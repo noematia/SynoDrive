@@ -19,16 +19,17 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Monta el WebDAV de un Synology como unidad de Windows")]
 [assembly: AssemblyProduct("SynoDrive")]
 [assembly: AssemblyCopyright("Licencia MIT")]
-[assembly: AssemblyVersion("3.0.0.0")]
-[assembly: AssemblyFileVersion("3.0.0.0")]
+[assembly: AssemblyVersion("3.1.0.0")]
+[assembly: AssemblyFileVersion("3.1.0.0")]
 
 namespace SynoDrive
 {
     public class Config
     {
         public string Server = "";
-        public string RemotePath = "";
+        public string RemotePath = "/home";   // carpeta personal del usuario en el Synology
         public string User = "";
+        public bool SavePassword = true;
         public string PasswordProtected = "";
         public string DriveLetter = "Z";
         public string Label = "Synology";
@@ -36,7 +37,9 @@ namespace SynoDrive
         public bool OpenExplorerOnMount = true;
         public bool IgnoreCertErrors = false;
 
-        public static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SynoDrive"); } }
+        // En modo portable (--portable) la configuración va en la carpeta "data" junto al .exe.
+        public static string PortableDir;
+        public static string Dir { get { return PortableDir ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SynoDrive"); } }
         static string FilePath { get { return Path.Combine(Dir, "config.xml"); } }
 
         public static Config Load()
@@ -55,18 +58,30 @@ namespace SynoDrive
             using (var s = File.Create(FilePath)) new XmlSerializer(typeof(Config)).Serialize(s, this);
         }
 
-        // Contraseña cifrada con DPAPI: solo tu usuario de Windows en este PC puede descifrarla.
+        // Contraseña: si se recuerda, se guarda cifrada con DPAPI (solo tu usuario de Windows en este PC puede descifrarla).
+        // Si no, solo se mantiene en memoria mientras SynoDrive está abierto.
+        string memPassword;
+
         [XmlIgnore]
         public string Password
         {
             get
             {
-                if (string.IsNullOrEmpty(PasswordProtected)) return "";
+                if (memPassword != null) return memPassword;
+                if (!SavePassword || string.IsNullOrEmpty(PasswordProtected)) return "";
                 try { return Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(PasswordProtected), null, DataProtectionScope.CurrentUser)); }
                 catch { return ""; }
             }
-            set { PasswordProtected = Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(value ?? ""), null, DataProtectionScope.CurrentUser)); }
+            set
+            {
+                memPassword = value ?? "";
+                PasswordProtected = SavePassword && memPassword.Length > 0
+                    ? Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(memPassword), null, DataProtectionScope.CurrentUser))
+                    : "";
+            }
         }
+
+        public void ForgetSessionPassword() { if (!SavePassword) memPassword = null; }
 
         public bool IsComplete { get { return Server.Trim().Length > 0 && User.Trim().Length > 0 && DriveLetter.Length == 1; } }
 
@@ -135,12 +150,47 @@ namespace SynoDrive
         public static readonly Font Section = new Font("Segoe UI Semibold", 10.5f);
         public static readonly Font Title = new Font("Segoe UI Semibold", 17f);
 
-        public static Icon AppIcon;
+        public static Icon AppIcon;   // icono de ventana
+        public static Icon TrayIcon;  // icono pequeño (bandeja)
 
-        public static Icon LoadIcon()
+        // Carga el icono embebido al tamaño exacto pedido (nítido a cualquier escala de pantalla).
+        public static Icon LoadIcon(int size)
         {
-            try { var ic = Icon.ExtractAssociatedIcon(Application.ExecutablePath); if (ic != null) return ic; } catch { }
+            try
+            {
+                using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("SynoDrive.icon.ico"))
+                    if (s != null) return new Icon(s, size, size);
+            }
+            catch { }
             return SystemIcons.Application;
+        }
+
+        // Logo para dibujar: toma la imagen PNG más adecuada del .ico y la escala con alta calidad.
+        public static Bitmap LoadBitmap(int size)
+        {
+            var bmp = new Bitmap(size, size);
+            try
+            {
+                byte[] ico;
+                using (var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("SynoDrive.icon.ico"))
+                using (var ms = new MemoryStream()) { s.CopyTo(ms); ico = ms.ToArray(); }
+                int count = BitConverter.ToUInt16(ico, 4), best = -1, bestSize = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    int sz = ico[6 + i * 16]; if (sz == 0) sz = 256;
+                    if (best < 0 || (bestSize < size && sz > bestSize) || (sz >= size && sz < bestSize)) { best = i; bestSize = sz; }
+                }
+                int len = BitConverter.ToInt32(ico, 6 + best * 16 + 8), off = BitConverter.ToInt32(ico, 6 + best * 16 + 12);
+                using (var img = Image.FromStream(new MemoryStream(ico, off, len)))
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.DrawImage(img, 0, 0, size, size);
+                }
+            }
+            catch { }
+            return bmp;
         }
 
         public static Button Primary(string text)
@@ -160,19 +210,42 @@ namespace SynoDrive
         }
     }
 
+    // Base de todas las ventanas: escala correctamente con el DPI de la pantalla.
+    class ThemedForm : Form
+    {
+        public ThemedForm(int width, int height)
+        {
+            SuspendLayout();
+            AutoScaleDimensions = new SizeF(96F, 96F);   // las medidas del código están pensadas para 100 %
+            AutoScaleMode = AutoScaleMode.Dpi;            // WinForms las multiplica por la escala real (125 %, 150 %...)
+            Font = Theme.Body; BackColor = Theme.Bg; ForeColor = Theme.Text;
+            Icon = Theme.AppIcon;
+            FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false; MinimizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            ClientSize = new Size(width, height);
+        }
+
+        protected override void OnLoad(EventArgs e) { ResumeLayout(false); base.OnLoad(e); }
+    }
+
     class Header : Panel
     {
         readonly string title, subtitle;
+        Bitmap logo;
         public Header(string title, string subtitle) { this.title = title; this.subtitle = subtitle; Dock = DockStyle.Top; Height = 84; DoubleBuffered = true; }
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
+            float k = g.DpiX / 96f;
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             using (var br = new LinearGradientBrush(ClientRectangle, Color.FromArgb(0, 90, 170), Color.FromArgb(0, 140, 220), 0f)) g.FillRectangle(br, ClientRectangle);
-            if (Theme.AppIcon != null) g.DrawIcon(new Icon(Theme.AppIcon, 48, 48), new Rectangle(20, 18, 48, 48));
-            using (var w = new SolidBrush(Color.White)) g.DrawString(title, Theme.Title, w, 78, 14);
-            using (var w = new SolidBrush(Color.FromArgb(215, 232, 250))) g.DrawString(subtitle, Theme.Body, w, 81, 48);
+            int s = (int)Math.Round(48 * k);
+            if (logo == null || logo.Width != s) logo = Theme.LoadBitmap(s);
+            g.DrawImage(logo, new Rectangle((int)(20 * k), (Height - s) / 2, s, s));
+            using (var w = new SolidBrush(Color.White)) g.DrawString(title, Theme.Title, w, 78 * k, 12 * k);
+            using (var w = new SolidBrush(Color.FromArgb(215, 232, 250))) g.DrawString(subtitle, Theme.Body, w, 81 * k, 48 * k);
         }
     }
 
@@ -187,21 +260,16 @@ namespace SynoDrive
     }
 
     // ---------- Instalación de WinFsp ----------
-    class InstallForm : Form
+    class InstallForm : ThemedForm
     {
         Label status = new Label { Left = 20, Top = 100, Width = 420, Height = 70, Font = Theme.Body, ForeColor = Theme.Text };
         ProgressBar bar = new ProgressBar { Left = 20, Top = 176, Width = 420, Height = 8 };
         Button go = Theme.Primary("Instalar");
         Button cancel = Theme.Secondary("Cancelar");
 
-        public InstallForm()
+        public InstallForm() : base(460, 250)
         {
             Text = "SynoDrive";
-            Icon = Theme.AppIcon;
-            FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false; MinimizeBox = false;
-            StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Theme.Bg; Font = Theme.Body;
-            ClientSize = new Size(460, 250);
             Controls.Add(new Header("Un paso más", "SynoDrive necesita el driver de unidades WinFsp"));
             status.Text = "WinFsp es un driver gratuito y de código abierto (winfsp.dev) que permite crear unidades como esta.\n" +
                           "Se descarga de su web oficial y se instala una sola vez. Windows te pedirá permiso.";
@@ -256,34 +324,33 @@ namespace SynoDrive
     }
 
     // ---------- Configuración ----------
-    class SettingsForm : Form
+    class SettingsForm : ThemedForm
     {
         TextBox server = new TextBox(), path = new TextBox(), user = new TextBox(), pass = new TextBox(), label = new TextBox();
         ComboBox letter = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
-        CheckBox auto = new CheckBox(), openExp = new CheckBox(), cert = new CheckBox();
+        CheckBox auto = new CheckBox(), openExp = new CheckBox(), cert = new CheckBox(), remember = new CheckBox();
         Label testResult = new Label { AutoSize = false, Height = 36, Font = Theme.Small };
         public Config Result;
 
-        public SettingsForm(Config c, bool connected)
+        public SettingsForm(Config c, bool connected) : base(520, 720)
         {
             Text = "SynoDrive - Configuración";
-            Icon = Theme.AppIcon;
-            FormBorderStyle = FormBorderStyle.FixedDialog; MaximizeBox = false; MinimizeBox = false;
-            StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Theme.Bg; Font = Theme.Body; ForeColor = Theme.Text;
-            AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(520, 692);
 
             Controls.Add(new Header("SynoDrive", "Tu Synology como una unidad más. Sin anuncios."));
 
             int y = 100;
-            var conn = AddCard("Conexión", ref y, 208);
+            var conn = AddCard("Conexión", ref y, 236);
             int cy = 40;
             Row(conn, "Servidor", server, "https://minas.synology.me:5006   ·   http://192.168.1.10:5005", ref cy);
-            Row(conn, "Carpeta", path, "Opcional. Ej: /home · vacío para ver todas", ref cy);
+            Row(conn, "Carpeta", path, "/home = tu carpeta personal · vacío = todas las carpetas", ref cy);
             Row(conn, "Usuario", user, null, ref cy);
             pass.UseSystemPasswordChar = true;
             Row(conn, "Contraseña", pass, null, ref cy);
+            remember.Text = "Recordar contraseña en este PC (cifrada)";
+            remember.SetBounds(140, cy - 4, 330, 22); remember.ForeColor = Theme.Text;
+            conn.Controls.Add(remember);
+            var tip = new ToolTip();
+            tip.SetToolTip(remember, "Si no la recuerdas, SynoDrive te la pedirá cada vez que conecte.");
 
             var drive = AddCard("Unidad", ref y, 112);
             cy = 40;
@@ -313,12 +380,13 @@ namespace SynoDrive
             Controls.Add(ok); Controls.Add(cancel);
             AcceptButton = ok; CancelButton = cancel;
 
-            var link = new LinkLabel { Text = "Código fuente · Licencia MIT", Left = 16, Top = ClientSize.Height - 42, AutoSize = true, Font = Theme.Small, LinkColor = Theme.Muted };
-            link.LinkClicked += delegate { try { Process.Start(Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "README.md")); } catch { } };
+            var link = new LinkLabel { Text = "Código fuente · v" + Installer.Version, Left = 16, Top = ClientSize.Height - 42, AutoSize = true, Font = Theme.Small, LinkColor = Theme.Muted };
+            link.LinkClicked += delegate { try { Process.Start(Installer.RepoUrl); } catch { } };
             Controls.Add(link);
 
             c = c ?? new Config();
             server.Text = c.Server; path.Text = c.RemotePath; user.Text = c.User; pass.Text = c.Password; label.Text = c.Label;
+            remember.Checked = c.SavePassword;
             letter.SelectedItem = (string.IsNullOrEmpty(c.DriveLetter) ? "Z" : c.DriveLetter.ToUpper()) + ":";
             if (letter.SelectedIndex < 0) letter.SelectedItem = "Z:";
             auto.Checked = c.StartWithWindows; openExp.Checked = c.OpenExplorerOnMount; cert.Checked = c.IgnoreCertErrors;
@@ -336,13 +404,16 @@ namespace SynoDrive
 
         static void Row(Control parent, string lbl, Control ctl, string hint, ref int y, int width = 330)
         {
-            parent.Controls.Add(new Label { Text = lbl, Left = 14, Top = y + 4, Width = 120, ForeColor = Theme.Text });
+            parent.Controls.Add(new Label { Text = lbl, Left = 14, Top = y + 4, AutoSize = true, ForeColor = Theme.Text });
             ctl.SetBounds(140, y, width, 26);
             parent.Controls.Add(ctl);
+            ctl.BringToFront();
             y += 32;
             if (hint != null)
             {
-                parent.Controls.Add(new Label { Text = hint, Left = 140, Top = y - 6, Width = 336, Height = 18, ForeColor = Theme.Muted, Font = Theme.Small });
+                var h = new Label { Text = hint, Left = 140, Top = y - 6, AutoSize = true, ForeColor = Theme.Muted, Font = Theme.Small };
+                parent.Controls.Add(h);
+                h.BringToFront();
                 y += 14;
             }
         }
@@ -360,7 +431,8 @@ namespace SynoDrive
             {
                 Server = server.Text.Trim(), RemotePath = path.Text.Trim(), User = user.Text.Trim(),
                 DriveLetter = ((string)letter.SelectedItem).Substring(0, 1), Label = label.Text.Trim(),
-                StartWithWindows = auto.Checked, OpenExplorerOnMount = openExp.Checked, IgnoreCertErrors = cert.Checked
+                StartWithWindows = auto.Checked, OpenExplorerOnMount = openExp.Checked, IgnoreCertErrors = cert.Checked,
+                SavePassword = remember.Checked
             };
             c.Password = pass.Text;
             return c;
@@ -369,6 +441,7 @@ namespace SynoDrive
         bool CheckInput(Config c)
         {
             if (!c.IsComplete) { MessageBox.Show(this, "Rellena el servidor y el usuario.", "SynoDrive"); return false; }
+            if (c.Password.Length == 0) { MessageBox.Show(this, "Escribe la contraseña.", "SynoDrive"); return false; }
             try { c.Url(); } catch { MessageBox.Show(this, "La dirección del servidor no es válida.", "SynoDrive"); return false; }
             return true;
         }
@@ -425,7 +498,7 @@ namespace SynoDrive
         public App()
         {
             ui = SynchronizationContext.Current;
-            tray = new NotifyIcon { Icon = Theme.AppIcon, Text = "SynoDrive", Visible = true };
+            tray = new NotifyIcon { Icon = Theme.TrayIcon, Text = "SynoDrive", Visible = true };
             var menu = new ContextMenuStrip { Font = Theme.Body, ShowImageMargin = false };
             stateItem = new ToolStripMenuItem("Desconectada") { Enabled = false };
             menu.Items.Add(stateItem);
@@ -477,6 +550,17 @@ namespace SynoDrive
                 using (var f = new InstallForm())
                     if (f.ShowDialog() != DialogResult.OK || !WinFsp.Installed) { MessageBox.Show("Sin el driver WinFsp no se puede crear la unidad.", "SynoDrive"); return; }
             }
+            if (string.IsNullOrEmpty(cfg.Password))
+            {
+                // contraseña no guardada: pedirla para esta sesión
+                using (var pf = new PasswordForm(cfg))
+                {
+                    if (pf.ShowDialog() != DialogResult.OK) { SetState("Desconectada"); return; }
+                    cfg.SavePassword = pf.Remember.Checked;
+                    cfg.Password = pf.Pass.Text;
+                    if (cfg.SavePassword) cfg.Save();
+                }
+            }
             busy = true;
             SetState("Conectando…");
             var c = cfg;
@@ -514,6 +598,7 @@ namespace SynoDrive
                     {
                         SetState("Desconectada");
                         Log.W("No se pudo conectar: " + err);
+                        if (err.Contains("contraseña")) c.ForgetSessionPassword();
                         if (MessageBox.Show("No se pudo conectar:\n\n" + err + "\n\n¿Abrir la configuración?", "SynoDrive",
                             MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes) ShowSettings();
                     }
@@ -550,21 +635,181 @@ namespace SynoDrive
         }
 
         [STAThread]
-        static void Main()
+        static void Main(string[] args)
         {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Theme.AppIcon = Theme.LoadIcon(SystemInformation.IconSize.Width);
+            Theme.TrayIcon = Theme.LoadIcon(SystemInformation.SmallIconSize.Width);
+
+            if (Array.IndexOf(args, "--uninstall") >= 0) { Installer.Uninstall(); return; }
+            bool portable = Array.IndexOf(args, "--portable") >= 0;
+            if (portable) Config.PortableDir = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "data");
+            else if (Installer.InstallIfNeeded()) return;
+
             WinFsp.HookAssembly();
             Directory.CreateDirectory(Config.Dir);
             Log.FilePath = Path.Combine(Config.Dir, "synodrive.log");
             bool first;
-            using (var m = new Mutex(true, "SynoDrive_SingleInstance", out first))
+            using (var m = new Mutex(true, portable ? Installer.MutexName + "_portable" : Installer.MutexName, out first))
             {
                 if (!first) { MessageBox.Show("SynoDrive ya está abierto (mira el icono junto al reloj).", "SynoDrive"); return; }
-                Application.EnableVisualStyles();
-                Application.SetCompatibleTextRenderingDefault(false);
                 SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
-                Theme.AppIcon = Theme.LoadIcon();
                 Application.Run(new App());
             }
+        }
+    }
+
+    // ---------- Pedir contraseña (si no se guarda) ----------
+    class PasswordForm : ThemedForm
+    {
+        public TextBox Pass = new TextBox { UseSystemPasswordChar = true };
+        public CheckBox Remember = new CheckBox { Text = "Recordar contraseña en este PC (cifrada)" };
+
+        public PasswordForm(Config c) : base(420, 236)
+        {
+            Text = "SynoDrive";
+            string host;
+            try { host = new Uri(c.Url()).Host; } catch { host = c.Server; }
+            Controls.Add(new Header("Contraseña", c.User + " · " + host));
+            Controls.Add(new Label { Text = "Contraseña", Left = 20, Top = 100, AutoSize = true });
+            Pass.SetBounds(20, 122, 380, 26);
+            Remember.SetBounds(20, 156, 380, 22);
+            var ok = Theme.Primary("Conectar");
+            var cancel = Theme.Secondary("Cancelar");
+            ok.SetBounds(206, 190, 110, 34);
+            cancel.SetBounds(322, 190, 78, 34);
+            ok.Click += delegate { if (Pass.Text.Length > 0) DialogResult = DialogResult.OK; };
+            cancel.DialogResult = DialogResult.Cancel;
+            Controls.AddRange(new Control[] { Pass, Remember, ok, cancel });
+            AcceptButton = ok; CancelButton = cancel;
+            Shown += delegate { Activate(); Pass.Focus(); };
+        }
+    }
+
+    // ---------- Instalación en el PC (sin administrador) ----------
+    // Al abrir el .exe descargado, se copia a %LOCALAPPDATA%\Programs\SynoDrive, crea el acceso del menú Inicio
+    // y se registra en "Aplicaciones instaladas" para poder desinstalarlo. Con --portable no se instala.
+    static class Installer
+    {
+        public const string RepoUrl = "https://github.com/noematia/SynoDrive";
+        public const string MutexName = "SynoDrive_SingleInstance";
+        const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\SynoDrive";
+
+        public static string Version
+        {
+            get { var v = Assembly.GetExecutingAssembly().GetName().Version; return v.Major + "." + v.Minor + "." + v.Build; }
+        }
+
+        public static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "SynoDrive"); } }
+        public static string ExePath { get { return Path.Combine(Dir, "SynoDrive.exe"); } }
+        static string StartMenuLink { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "SynoDrive.lnk"); } }
+
+        static bool RunningInstalled
+        {
+            get { return string.Equals(Path.GetFullPath(Application.ExecutablePath), Path.GetFullPath(ExePath), StringComparison.OrdinalIgnoreCase); }
+        }
+
+        // Devuelve true si este proceso debe terminar (porque se ha lanzado la copia instalada).
+        public static bool InstallIfNeeded()
+        {
+            if (RunningInstalled) { try { Register(); } catch { } return false; }
+            try
+            {
+                bool copy = true;
+                if (File.Exists(ExePath))
+                {
+                    var installed = new Version(FileVersionInfo.GetVersionInfo(ExePath).FileVersion ?? "0.0.0.0");
+                    var mine = Assembly.GetExecutingAssembly().GetName().Version;
+                    copy = installed < mine;
+                }
+                if (copy)
+                {
+                    if (IsRunning())
+                    {
+                        MessageBox.Show("SynoDrive ya está abierto. Ciérralo (icono junto al reloj → Salir) y vuelve a abrir este archivo para actualizarlo.", "SynoDrive");
+                        return true;
+                    }
+                    Directory.CreateDirectory(Dir);
+                    File.Copy(Application.ExecutablePath, ExePath, true);
+                }
+                Register();
+                Process.Start(ExePath);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                // si no se puede instalar, se sigue usando desde donde está
+                MessageBox.Show("No se pudo instalar SynoDrive (" + ex.Message + "). Se abrirá sin instalar.", "SynoDrive");
+                return false;
+            }
+        }
+
+        static bool IsRunning()
+        {
+            Mutex m;
+            if (Mutex.TryOpenExisting(MutexName, out m)) { m.Dispose(); return true; }
+            return false;
+        }
+
+        static void Register()
+        {
+            CreateShortcut(StartMenuLink, ExePath, "Tu Synology como una unidad de Windows");
+            using (var k = Registry.CurrentUser.CreateSubKey(UninstallKey))
+            {
+                k.SetValue("DisplayName", "SynoDrive");
+                k.SetValue("DisplayVersion", Version);
+                k.SetValue("Publisher", "SynoDrive (código abierto)");
+                k.SetValue("DisplayIcon", ExePath + ",0");
+                k.SetValue("InstallLocation", Dir);
+                k.SetValue("URLInfoAbout", RepoUrl);
+                k.SetValue("UninstallString", "\"" + ExePath + "\" --uninstall");
+                k.SetValue("NoModify", 1, RegistryValueKind.DWord);
+                k.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+                try { k.SetValue("EstimatedSize", (int)(new System.IO.FileInfo(ExePath).Length / 1024), RegistryValueKind.DWord); } catch { }
+            }
+            // si el arranque con Windows apuntaba a otra copia, apuntarlo a la instalada
+            using (var run = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", true))
+                if (run != null && run.GetValue("SynoDrive") != null) run.SetValue("SynoDrive", "\"" + ExePath + "\"");
+        }
+
+        static void CreateShortcut(string lnkPath, string target, string description)
+        {
+            var t = Type.GetTypeFromProgID("WScript.Shell");
+            object shell = Activator.CreateInstance(t);
+            try
+            {
+                object lnk = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+                var lt = lnk.GetType();
+                lt.InvokeMember("TargetPath", BindingFlags.SetProperty, null, lnk, new object[] { target });
+                lt.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, lnk, new object[] { Path.GetDirectoryName(target) });
+                lt.InvokeMember("Description", BindingFlags.SetProperty, null, lnk, new object[] { description });
+                lt.InvokeMember("IconLocation", BindingFlags.SetProperty, null, lnk, new object[] { target + ",0" });
+                lt.InvokeMember("Save", BindingFlags.InvokeMethod, null, lnk, null);
+                System.Runtime.InteropServices.Marshal.FinalReleaseComObject(lnk);
+            }
+            finally { System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shell); }
+        }
+
+        public static void Uninstall()
+        {
+            if (IsRunning())
+            {
+                MessageBox.Show("Cierra SynoDrive antes de desinstalarlo (icono junto al reloj → Salir).", "SynoDrive");
+                return;
+            }
+            var r = MessageBox.Show("Se va a desinstalar SynoDrive.\n\n¿Borrar también tu configuración guardada (servidor, usuario y contraseña)?\n\n" +
+                "Sí: borrar todo · No: conservar la configuración · Cancelar: no desinstalar",
+                "Desinstalar SynoDrive", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            if (r == DialogResult.Cancel) return;
+            try { File.Delete(StartMenuLink); } catch { }
+            try { Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, false); } catch { }
+            try { Autostart.Apply(false); } catch { }
+            if (r == DialogResult.Yes) { try { Directory.Delete(Config.Dir, true); } catch { } }
+            // el .exe en uso no se puede borrar a sí mismo: se borra la carpeta un momento después de salir
+            Process.Start(new ProcessStartInfo("cmd.exe", "/c timeout /t 2 /nobreak >nul & rmdir /s /q \"" + Dir + "\"")
+                { CreateNoWindow = true, UseShellExecute = false, WindowStyle = ProcessWindowStyle.Hidden });
+            MessageBox.Show("SynoDrive se ha desinstalado.", "SynoDrive");
         }
     }
 }

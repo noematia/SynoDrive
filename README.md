@@ -16,8 +16,8 @@ SynoDrive monta una carpeta WebDAV —por ejemplo la de un Synology— como una 
 - **Funciona con cualquier programa**: Office, editores de imagen o de vídeo… Si un programa escribe en desorden, SynoDrive guarda el archivo completo en el NAS al guardar o al cerrar.
 - **Icono en la bandeja**: abrir, reconectar, desconectar y configurar con un clic.
 - **Arranque con Windows** opcional, con reintentos si la red tarda en estar lista.
-- **Contraseña cifrada** con DPAPI de Windows: solo tu usuario, en tu PC, puede leerla.
-- **Ligero**: un único `.exe` de menos de 100 KB, sin instalador ni dependencias aparte de WinFsp.
+- **Contraseña cifrada** con DPAPI de Windows, o sin guardar: tú eliges.
+- **Ligero**: un único `.exe` de unos 100 KB que se instala solo, sin dependencias aparte de WinFsp.
 
 ## Requisitos
 
@@ -25,13 +25,20 @@ SynoDrive monta una carpeta WebDAV —por ejemplo la de un Synology— como una 
 - [WinFsp](https://winfsp.dev), el driver de sistemas de archivos. **SynoDrive lo instala por ti** la primera vez si no lo tienes.
 - Un servidor WebDAV. En Synology: *Centro de paquetes → WebDAV Server*, y activa HTTPS (puerto 5006) o HTTP (puerto 5005).
 
-## Uso
+## Instalación y uso
 
 1. Descarga `SynoDrive.exe` de [Releases](../../releases) y ábrelo.
-2. Rellena el servidor (`https://tunas.synology.me:5006`), el usuario y la contraseña, y elige una letra de unidad.
-3. Pulsa **Probar conexión** y luego **Guardar y conectar**.
+   - Se instala solo, sin pedir permisos de administrador: se copia a `%LOCALAPPDATA%\Programs\SynoDrive`, crea un acceso en el menú Inicio y aparece en *Configuración → Aplicaciones instaladas*, desde donde se puede desinstalar.
+   - Para actualizar, abre el `.exe` de una versión más nueva.
+2. Rellena el servidor (`https://tunas.synology.me:5006`), el usuario y la contraseña, y elige una letra de unidad. La carpeta por defecto es `/home`, tu carpeta personal en el Synology; déjala vacía para ver todas las carpetas compartidas.
+3. Elige si quieres **recordar la contraseña**. Si la recuerdas, se guarda cifrada; si no, SynoDrive te la pedirá cada vez que conecte.
+4. Pulsa **Probar conexión** y luego **Guardar y conectar**.
 
 La configuración se guarda en `%LOCALAPPDATA%\SynoDrive\config.xml` y el registro de actividad en `%LOCALAPPDATA%\SynoDrive\synodrive.log`.
+
+### Modo portable
+
+`SynoDrive.exe --portable` no se instala y guarda su configuración en una carpeta `data` junto al `.exe`. Sirve, por ejemplo, para llevarlo en un USB.
 
 ## Cómo funciona
 
@@ -71,6 +78,15 @@ Antes, compila el programa de prueba:
 %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /codepage:65001 /out:tests\MountTest.exe /r:"C:\Program Files (x86)\WinFsp\bin\winfsp-msil.dll" /r:System.Security.dll /r:System.Core.dll /r:System.Xml.dll tests\MountTest.cs src\SynoFs.cs
 ```
 
+### Publicar una versión
+
+GitHub Actions (`.github/workflows/build.yml`) compila el programa en cada cambio y deja el `.exe` como artefacto. Para publicar una *release*:
+
+1. Sube la versión en `src/SynoDrive.cs` (`AssemblyVersion` y `AssemblyFileVersion`) y en `assets/app.manifest`.
+2. Crea y sube la etiqueta: `git tag v3.2.0` y luego `git push origin v3.2.0`.
+
+El flujo comprueba que la etiqueta coincide con la versión del programa y crea la release con `SynoDrive.exe` y su hash SHA-256.
+
 ## Estructura
 
 | Ruta | Contenido |
@@ -78,6 +94,7 @@ Antes, compila el programa de prueba:
 | `src/SynoDrive.cs` | Interfaz: bandeja, configuración, instalación de WinFsp |
 | `src/SynoFs.cs` | Cliente WebDAV y sistema de archivos sobre WinFsp |
 | `assets/icon.ico` | Icono (generado con `tools/make-icon.ps1`) |
+| `assets/app.manifest` | Manifiesto: nitidez con escalado de pantalla (DPI) |
 | `tests/` | Herramienta de montaje sin interfaz y pruebas de extremo a extremo |
 
 ## Limitaciones conocidas

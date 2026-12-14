@@ -19,12 +19,10 @@ if not exist assets\icon.ico powershell -NoProfile -ExecutionPolicy Bypass -File
 if not exist bin mkdir bin
 
 "%CSC%" /nologo /codepage:65001 /target:winexe /optimize+ /platform:anycpu ^
-  /win32icon:assets\icon.ico ^
+  /win32icon:assets\icon.ico /win32manifest:assets\app.manifest /resource:assets\icon.ico,SynoDrive.icon.ico ^
   /out:bin\SynoDrive.exe ^
   /r:"%WINFSP%bin\winfsp-msil.dll" ^
   /r:System.Security.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Core.dll /r:System.Xml.dll ^
   src\*.cs
 if errorlevel 1 exit /b 1
-copy /y README.md bin\ >nul
-copy /y LICENSE bin\ >nul
 echo Listo: bin\SynoDrive.exe

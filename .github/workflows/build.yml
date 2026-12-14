@@ -1,0 +1,76 @@
+# Compila SynoDrive en cada cambio y publica una release cuando se sube una etiqueta vX.Y.Z.
+#
+# Para publicar una versión nueva:
+#   1. Sube la versión en src/SynoDrive.cs (AssemblyVersion y AssemblyFileVersion) y en assets/app.manifest.
+#   2. git tag v3.2.0 && git push origin v3.2.0
+# El flujo compila, comprueba que la versión del .exe coincide con la etiqueta y crea la release con SynoDrive.exe.
+name: Build y release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar WinFsp (necesario para compilar)
+        run: choco install winfsp -y --no-progress
+
+      - name: Compilar
+        shell: cmd
+        run: build.bat
+
+      - name: Comprobar versión
+        id: version
+        shell: pwsh
+        run: |
+          $v = (Get-Item bin\SynoDrive.exe).VersionInfo.FileVersion
+          $short = ($v -split '\.')[0..2] -join '.'
+          "version=$short" >> $env:GITHUB_OUTPUT
+          Write-Host "SynoDrive.exe versión $v"
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tag = $env:GITHUB_REF_NAME.TrimStart('v')
+            if ($tag -ne $short) { throw "La etiqueta v$tag no coincide con la versión del programa ($short). Actualiza AssemblyVersion en src/SynoDrive.cs." }
+          }
+
+      - name: Calcular SHA-256
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash bin\SynoDrive.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  SynoDrive.exe" | Out-File -Encoding ascii bin\SynoDrive.exe.sha256
+          Write-Host $h
+
+      - name: Guardar el .exe como artefacto
+        uses: actions/upload-artifact@v4
+        with:
+          name: SynoDrive-${{ steps.version.outputs.version }}
+          path: |
+            bin/SynoDrive.exe
+            bin/SynoDrive.exe.sha256
+
+      - name: Publicar release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: SynoDrive ${{ github.ref_name }}
+          files: |
+            bin/SynoDrive.exe
+            bin/SynoDrive.exe.sha256
+          generate_release_notes: true
+          body: |
+            **Descarga `SynoDrive.exe` y ábrelo**: se instala solo (sin administrador) y aparece en el menú Inicio.
+            La primera vez te ofrecerá instalar el driver gratuito [WinFsp](https://winfsp.dev) si no lo tienes.
+
+            Para usarlo sin instalar: `SynoDrive.exe --portable`.
+
+            > Windows SmartScreen puede avisar porque el ejecutable no está firmado. Pulsa *Más información → Ejecutar de todas formas*.
+            > Puedes comprobar el archivo con el hash SHA-256 adjunto.
