@@ -36,6 +36,11 @@ try {
     Check "Velocidad real de red (no instantánea)" ($done -gt 5) ("{0:N1}s para 20 MB a $BwLimit/s" -f $done)
     Check "Archivo íntegro en el NAS" ((Get-FileHash "$srv\copia.bin").Hash -eq $hash) ""
 
+    # Permisos: la unidad solo debe ser accesible para quien la monta (más SYSTEM y administradores)
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $sddl = (Get-Acl "$Drive\copia.bin").Sddl
+    Check "Unidad privada del usuario (sin acceso para Todos)" (($sddl -match [regex]::Escape($me)) -and ($sddl -notmatch ';(WD|AU|BU)\)')) ($sddl -replace 'S-1-5-21-[\d-]+','<yo>')
+
     # 2) Listado y lectura de vuelta
     Check "Aparece en el listado" ((Get-ChildItem "$Drive\" | ? Name -eq "copia.bin").Length -eq 20MB) ""
     Check "Lectura desde la unidad íntegra" ((Get-FileHash "$Drive\copia.bin").Hash -eq $hash) ""

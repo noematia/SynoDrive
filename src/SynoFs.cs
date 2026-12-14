@@ -55,21 +55,97 @@ namespace SynoDrive
         public DateTime Created = DateTime.UtcNow;
     }
 
+    // ---------------- Utilidades de seguridad ----------------
+    static class Net
+    {
+        static bool done;
+
+        public static void Init()
+        {
+            if (done) return;
+            done = true;
+            // Solo TLS 1.2 y 1.3 (TLS 1.0/1.1 están obsoletos). 12288 = TLS 1.3, no existe en .NET antiguos.
+            try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)(3072 | 12288); }
+            catch (NotSupportedException) { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; }
+            ServicePointManager.DefaultConnectionLimit = 32;
+            ServicePointManager.Expect100Continue = false;
+        }
+
+        // XML del servidor: sin DTD ni entidades externas (evita XXE y "billion laughs") y con tamaño acotado.
+        public static XmlDocument LoadXml(Stream st)
+        {
+            var settings = new XmlReaderSettings
+            {
+                DtdProcessing = DtdProcessing.Prohibit,
+                XmlResolver = null,
+                MaxCharactersInDocument = 256L * 1024 * 1024
+            };
+            var doc = new XmlDocument { XmlResolver = null };
+            using (var reader = XmlReader.Create(st, settings)) doc.Load(reader);
+            return doc;
+        }
+
+        // Nombres que el servidor puede devolver pero que en Windows serían peligrosos o ambiguos:
+        // ".", "..", separadores de ruta, flujos alternativos (":"), comodines y caracteres de control.
+        public static bool SafeName(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name == "." || name == ".." || name.Length > 255) return false;
+            foreach (char c in name)
+                if (c < 32 || c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') return false;
+            return true;
+        }
+
+        // Descriptor de seguridad: acceso solo para el usuario actual, SYSTEM y administradores.
+        // Sin esto, otros usuarios del mismo PC podrían entrar en la unidad con las credenciales de quien la montó.
+        public static byte[] UserOnlySd()
+        {
+            string sid = System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+            var sd = new RawSecurityDescriptor("O:" + sid + "G:" + sid + "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + sid + ")");
+            var b = new byte[sd.BinaryLength];
+            sd.GetBinaryForm(b, 0);
+            return b;
+        }
+    }
+
     // ---------------- Cliente WebDAV ----------------
     public class DavClient
     {
         public const int ST_NETWORK = unchecked((int)0xC000023C); // STATUS_NETWORK_UNREACHABLE
         readonly string baseUrl, basePath, auth;
+        readonly bool allowUntrusted;
+        readonly string pinned;
 
-        public DavClient(string url, string user, string pass, bool ignoreCert)
+        // Huella SHA-256 del certificado no válido que se ha aceptado en esta sesión (para guardarla y fijarla).
+        public string SeenThumbprint;
+        // true si el servidor presentó un certificado no válido distinto del fijado (posible suplantación).
+        public bool PinMismatch;
+
+        // allowUntrusted: acepta un certificado no válido (autofirmado), pero SOLO el fijado en pinnedThumbprint;
+        // si aún no hay ninguno fijado, acepta el primero que vea y lo deja en SeenThumbprint.
+        public DavClient(string url, string user, string pass, bool allowUntrusted, string pinnedThumbprint)
         {
             baseUrl = url.TrimEnd('/');
             basePath = Uri.UnescapeDataString(new Uri(baseUrl + "/").AbsolutePath).TrimEnd('/');
             auth = "Basic " + Convert.ToBase64String(Encoding.UTF8.GetBytes(user + ":" + pass));
-            ServicePointManager.SecurityProtocol = (SecurityProtocolType)(3072 | 768 | 192);
-            ServicePointManager.DefaultConnectionLimit = 32;
-            ServicePointManager.Expect100Continue = false;
-            if (ignoreCert) ServicePointManager.ServerCertificateValidationCallback = delegate { return true; };
+            this.allowUntrusted = allowUntrusted;
+            pinned = string.IsNullOrEmpty(pinnedThumbprint) ? null : pinnedThumbprint;
+            Net.Init();
+        }
+
+        // Validación por petición: nunca se toca la validación global del proceso.
+        bool ValidateCert(object sender, System.Security.Cryptography.X509Certificates.X509Certificate cert,
+            System.Security.Cryptography.X509Certificates.X509Chain chain, System.Net.Security.SslPolicyErrors errors)
+        {
+            if (errors == System.Net.Security.SslPolicyErrors.None) return true;
+            if (!allowUntrusted || cert == null) return false;
+            string thumb;
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                thumb = BitConverter.ToString(sha.ComputeHash(cert.GetRawCertData())).Replace("-", "");
+            string expected = pinned ?? SeenThumbprint;
+            if (expected == null) { SeenThumbprint = thumb; return true; }
+            if (string.Equals(expected, thumb, StringComparison.OrdinalIgnoreCase)) return true;
+            PinMismatch = true;
+            return false;
         }
 
         public string Url(string path, bool dir)
@@ -92,7 +168,16 @@ namespace SynoDrive
             r.Timeout = 60000;
             r.ReadWriteTimeout = 300000;
             r.ServicePoint.Expect100Continue = false;
+            r.ServerCertificateValidationCallback = ValidateCert;
             return r;
+        }
+
+        // Con AllowAutoRedirect=false, .NET devuelve las redirecciones (3xx) como respuestas normales:
+        // hay que rechazarlas para no tomar la página de redirección por contenido o por éxito.
+        static void Require2xx(HttpWebResponse resp, string what)
+        {
+            int c = (int)resp.StatusCode;
+            if (c < 200 || c > 299) throw new DavException(FileSystemBase.STATUS_IO_DEVICE_ERROR, what + ": HTTP " + c);
         }
 
         public static DavException Map(WebException we, string what)
@@ -142,6 +227,7 @@ namespace SynoDrive
                     {
                         int code = (int)resp.StatusCode;
                         if (code == 301 || code == 302) { if (!dir) continue; throw new DavException(FileSystemBase.STATUS_IO_DEVICE_ERROR, "redirección inesperada"); }
+                        Require2xx(resp, "PROPFIND " + path);
                         using (var st = resp.GetResponseStream()) return Parse(st, path, depth);
                     }
                 }
@@ -157,8 +243,7 @@ namespace SynoDrive
 
         List<DavEntry> Parse(Stream st, string path, int depth)
         {
-            var doc = new XmlDocument { XmlResolver = null };
-            doc.Load(st);
+            var doc = Net.LoadXml(st);
             var ns = new XmlNamespaceManager(doc.NameTable);
             ns.AddNamespace("D", "DAV:");
             string self = (basePath + path.Replace('\\', '/')).TrimEnd('/');
@@ -185,7 +270,7 @@ namespace SynoDrive
                 e.Name = slash >= 0 ? p.Substring(slash + 1) : p;
                 e.IsDir = prop.SelectSingleNode("D:resourcetype/D:collection", ns) != null;
                 var len = prop.SelectSingleNode("D:getcontentlength", ns);
-                long l; if (len != null && long.TryParse(len.InnerText.Trim(), out l)) e.Size = l;
+                long l; if (len != null && long.TryParse(len.InnerText.Trim(), out l) && l > 0) e.Size = l;
                 DateTime d;
                 var mod = prop.SelectSingleNode("D:getlastmodified", ns);
                 if (mod != null && DateTime.TryParse(mod.InnerText.Trim(), CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out d)) e.Modified = d;
@@ -194,7 +279,8 @@ namespace SynoDrive
                 else e.Created = e.Modified;
                 if (e.IsDir) e.Size = 0;
                 if (depth == 0) { if (isSelf || list.Count == 0) list.Add(e); }
-                else if (e.Name.Length > 0) list.Add(e);
+                else if (Net.SafeName(e.Name)) list.Add(e);
+                else if (e.Name.Length > 0) Log.W("Nombre no válido en Windows, se omite: " + e.Name);
             }
             return list;
         }
@@ -209,6 +295,7 @@ namespace SynoDrive
                 using (var resp = (HttpWebResponse)r.GetResponse())
                 using (var s = resp.GetResponseStream())
                 {
+                    Require2xx(resp, "GET " + path);
                     if (resp.StatusCode == HttpStatusCode.OK && off > 0) Skip(s, off); // el servidor ignoró el Range
                     int total = 0, n;
                     while (total < len && (n = s.Read(buf, total, len - total)) > 0) total += n;
@@ -233,8 +320,11 @@ namespace SynoDrive
             var r = Req("GET", Url(path, false));
             try
             {
-                using (var resp = r.GetResponse())
-                using (var s = resp.GetResponseStream()) s.CopyTo(dest, 1 << 20);
+                using (var resp = (HttpWebResponse)r.GetResponse())
+                {
+                    Require2xx(resp, "GET " + path);
+                    using (var s = resp.GetResponseStream()) s.CopyTo(dest, 1 << 20);
+                }
             }
             catch (WebException we) { throw Map(we, "GET " + path); }
         }
@@ -292,7 +382,7 @@ namespace SynoDrive
             var r = Req(method, url);
             if (setup != null) setup(r);
             r.ContentLength = 0;
-            try { using (r.GetResponse()) { } }
+            try { using (var resp = (HttpWebResponse)r.GetResponse()) Require2xx(resp, what); }
             catch (WebException we) { throw Map(we, what); }
         }
 
@@ -322,8 +412,7 @@ namespace SynoDrive
                 using (var resp = r.GetResponse())
                 using (var st = resp.GetResponseStream())
                 {
-                    var doc = new XmlDocument { XmlResolver = null };
-                    doc.Load(st);
+                    var doc = Net.LoadXml(st);
                     var ns = new XmlNamespaceManager(doc.NameTable); ns.AddNamespace("D", "DAV:");
                     var a = doc.SelectSingleNode("//D:quota-available-bytes", ns);
                     var u = doc.SelectSingleNode("//D:quota-used-bytes", ns);
@@ -402,12 +491,7 @@ namespace SynoDrive
             this.dav = dav; this.label = label; this.tempDir = tempDir;
             Directory.CreateDirectory(tempDir);
             foreach (var f in Directory.GetFiles(tempDir)) { try { File.Delete(f); } catch { } }
-            if (defaultSd == null)
-            {
-                var sd = new RawSecurityDescriptor("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)");
-                defaultSd = new byte[sd.BinaryLength];
-                sd.GetBinaryForm(defaultSd, 0);
-            }
+            if (defaultSd == null) defaultSd = Net.UserOnlySd();
         }
 
         // ---- utilidades ----
@@ -1103,6 +1187,9 @@ namespace SynoDrive
             }
             catch (DavException ex)
             {
+                if (dav.PinMismatch)
+                    return "El certificado del NAS ha cambiado respecto al que aceptaste. Podría ser una suplantación.\n" +
+                           "Si lo has renovado tú, abre la configuración y guarda de nuevo para aceptar el certificado nuevo.";
                 if (ex.Message.Contains("HTTP 401")) return "Usuario o contraseña incorrectos.";
                 if (ex.Message.Contains("HTTP 403")) return "Tu usuario no tiene permiso para usar WebDAV en el Synology.";
                 if (ex.Message.Contains("HTTP 404") || ex.Message.Contains("HTTP 409")) return "La carpeta no existe en el servidor.";
@@ -1123,7 +1210,7 @@ namespace SynoDrive
             var host = new FileSystemHost(fs);
             string share = System.Text.RegularExpressions.Regex.Replace(string.IsNullOrEmpty(label) ? "Synology" : label, @"[\\/:*?""<>|]", "_");
             host.Prefix = @"\Synology\" + share;
-            int st = host.Mount(drive, null, false, 0);
+            int st = host.Mount(drive, Net.UserOnlySd(), false, 0); // la unidad solo es accesible para el usuario que la monta
             if (st != FileSystemBase.STATUS_SUCCESS)
             {
                 host.Dispose();

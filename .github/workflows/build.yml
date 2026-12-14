@@ -2,7 +2,7 @@
 #
 # Publicar una versión:
 #   1. Sube la versión en src/SynoDrive.cs (AssemblyVersion y AssemblyFileVersion) y en assets/app.manifest.
-#   2. git tag v3.2.0 && git push origin v3.2.0
+#   2. git tag v3.2.1 && git push origin v3.2.1
 #
 # Firma de código (SignPath Foundation, gratis para open source) — ver CODE_SIGNING.md.
 # Se activa sola cuando existen en el repositorio:
@@ -10,6 +10,11 @@
 #   - secreto   SIGNPATH_API_TOKEN         (Settings → Secrets and variables → Actions → Secrets)
 #   - opcional: variable SIGNPATH_PROJECT_SLUG (por defecto "SynoDrive")
 # Sin ellas, todo se compila y publica igual, pero sin firmar.
+#
+# Seguridad del flujo:
+#   - Las acciones de terceros van fijadas a un commit concreto (no a una etiqueta, que se puede mover).
+#   - El trabajo de compilación solo tiene permiso de lectura; el de publicación es el único que puede escribir.
+#   - WinFsp se descarga de su repositorio oficial y se comprueba su firma digital antes de usarlo.
 name: Build y release
 
 on:
@@ -20,8 +25,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  actions: read
+  contents: read
 
 # Una compilación nueva en la misma rama cancela la anterior que siga en curso.
 concurrency:
@@ -36,11 +40,36 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Descargar y verificar WinFsp (oficial)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $h = @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'SynoDrive-CI' }
+          $rel = Invoke-RestMethod https://api.github.com/repos/winfsp/winfsp/releases/latest -Headers $h
+          $a = $rel.assets | Where-Object name -like '*.msi' | Select-Object -First 1
+          if ($a.browser_download_url -notlike 'https://github.com/winfsp/winfsp/releases/download/*') { throw "URL inesperada: $($a.browser_download_url)" }
+          Write-Host "WinFsp $($rel.tag_name): $($a.name)"
+          Invoke-WebRequest $a.browser_download_url -OutFile winfsp.msi
+          $sig = Get-AuthenticodeSignature winfsp.msi
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike '*O=NAVIMATICS LLC*') { throw "Firma de WinFsp no válida: $($sig.Status) $($sig.SignerCertificate.Subject)" }
+          Write-Host "Firma correcta: $($sig.SignerCertificate.Subject)"
 
       - name: Instalar WinFsp (necesario para compilar)
-        run: choco install winfsp -y --no-progress
+        shell: pwsh
+        run: |
+          $p = Start-Process msiexec.exe -ArgumentList '/i', 'winfsp.msi', '/qn', '/norestart' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "msiexec terminó con código $($p.ExitCode)" }
 
       - name: Compilar SynoDrive.exe
         shell: cmd
@@ -51,6 +80,7 @@ jobs:
         shell: pwsh
         run: |
           $v = (Get-Item bin\SynoDrive.exe).VersionInfo.FileVersion
+          if ($v -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw "Versión inesperada: $v" }
           $short = ($v -split '\.')[0..2] -join '.'
           "version=$short" >> $env:GITHUB_OUTPUT
           Write-Host "SynoDrive.exe versión $v"
@@ -63,14 +93,14 @@ jobs:
       - name: Subir SynoDrive.exe para firmar
         if: env.SIGN == 'true'
         id: unsigned-exe
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unsigned-exe
           path: bin/SynoDrive.exe
 
       - name: Firmar SynoDrive.exe
         if: env.SIGN == 'true'
-        uses: signpath/github-action-submit-signing-request@v1
+        uses: signpath/github-action-submit-signing-request@ced31329c0317e779dad2eec2a7c3bb46ea1343e # v1
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -87,37 +117,28 @@ jobs:
         run: Copy-Item signed-exe\SynoDrive.exe bin\SynoDrive.exe -Force
 
       # ---------- Instalador ----------
-      - name: Descargar WinFsp para incluirlo en el instalador
-        shell: pwsh
-        run: |
-          $h = @{ Authorization = "Bearer ${{ secrets.GITHUB_TOKEN }}"; 'User-Agent' = 'SynoDrive-CI' }
-          $rel = Invoke-RestMethod https://api.github.com/repos/winfsp/winfsp/releases/latest -Headers $h
-          $a = $rel.assets | Where-Object name -like '*.msi' | Select-Object -First 1
-          Write-Host "WinFsp $($rel.tag_name): $($a.name)"
-          Invoke-WebRequest $a.browser_download_url -OutFile winfsp.msi
-          $sig = Get-AuthenticodeSignature winfsp.msi
-          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike '*Navimatics*') { throw "Firma de WinFsp no válida: $($sig.Status)" }
-
       - name: Crear instalador
         shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
-          & $iscc /Qp "/DAppVersion=${{ steps.version.outputs.version }}" "/DWinFspMsi=$PWD\winfsp.msi" installer\SynoDrive.iss
+          if (-not (Test-Path $iscc)) { throw "Inno Setup no está en el runner" }
+          & $iscc /Qp "/DAppVersion=$env:APP_VERSION" "/DWinFspMsi=$PWD\winfsp.msi" installer\SynoDrive.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Get-Item bin\SynoDrive-Setup-*.exe | Format-Table Name, Length
 
       - name: Subir instalador para firmar
         if: env.SIGN == 'true'
         id: unsigned-setup
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unsigned-setup
           path: bin/SynoDrive-Setup-*.exe
 
       - name: Firmar instalador
         if: env.SIGN == 'true'
-        uses: signpath/github-action-submit-signing-request@v1
+        uses: signpath/github-action-submit-signing-request@ced31329c0317e779dad2eec2a7c3bb46ea1343e # v1
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -152,7 +173,6 @@ jobs:
           if (Test-Path "$env:ProgramData\Microsoft\Windows\Start Menu\Programs\SynoDrive.lnk") { throw "La desinstalación no quitó el acceso del menú Inicio" }
           Write-Host "Desinstalado OK"
 
-      # ---------- Publicación ----------
       - name: Calcular SHA-256
         shell: pwsh
         run: |
@@ -163,30 +183,45 @@ jobs:
           }
 
       - name: Guardar como artefacto
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: SynoDrive-${{ steps.version.outputs.version }}
+          name: SynoDrive
+          if-no-files-found: error
           path: |
             bin/SynoDrive.exe
             bin/SynoDrive-Setup-*.exe
             bin/*.sha256
 
+  # Único trabajo con permiso de escritura: solo se ejecuta para etiquetas vX.Y.Z y solo publica lo ya compilado.
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: SynoDrive
+          path: dist
+
       - name: Publicar release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           name: SynoDrive ${{ github.ref_name }}
+          fail_on_unmatched_files: true
           files: |
-            bin/SynoDrive-Setup-*.exe
-            bin/SynoDrive.exe
-            bin/*.sha256
+            dist/SynoDrive-Setup-*.exe
+            dist/SynoDrive.exe
+            dist/*.sha256
           generate_release_notes: true
           body: |
             ## Descarga
 
             | Archivo | Para quién |
             |---|---|
-            | **`SynoDrive-Setup-${{ steps.version.outputs.version }}.exe`** | **Recomendado.** Instalador con asistente: elige instalar para todos los usuarios o solo para ti. Incluye el driver WinFsp. |
+            | **`SynoDrive-Setup-${{ needs.build.outputs.version }}.exe`** | **Recomendado.** Instalador con asistente: elige instalar para todos los usuarios o solo para ti. Incluye el driver WinFsp. |
             | `SynoDrive.exe` | Sin asistente: al abrirlo se instala solo para tu usuario (sin administrador). Con `--portable` se usa sin instalar. |
 
             Se desinstala desde *Configuración → Aplicaciones → Aplicaciones instaladas*.

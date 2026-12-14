@@ -62,7 +62,7 @@ Name: "{autodesktop}\SynoDrive"; Filename: "{app}\SynoDrive.exe"; Tasks: desktop
 [Run]
 #if WinFspMsi != ""
 ; Driver WinFsp (gratuito, código abierto) solo si no está instalado.
-Filename: "msiexec.exe"; Parameters: "/i ""{tmp}\winfsp.msi"" /passive /norestart"; StatusMsg: "Instalando el driver WinFsp..."; Verb: "runas"; Flags: shellexec waituntilterminated; Check: NeedsWinFsp
+Filename: "{sys}\msiexec.exe"; Parameters: "/i ""{tmp}\winfsp.msi"" /passive /norestart"; StatusMsg: "Instalando el driver WinFsp..."; Flags: waituntilterminated; Check: NeedsWinFsp
 #endif
 Filename: "{app}\SynoDrive.exe"; Description: "{cm:LaunchProgram,SynoDrive}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 

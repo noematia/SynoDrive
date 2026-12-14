@@ -17,6 +17,7 @@ SynoDrive monta una carpeta WebDAV —por ejemplo la de un Synology— como una 
 - **Icono en la bandeja**: abrir, reconectar, desconectar y configurar con un clic.
 - **Arranque con Windows** opcional, con reintentos si la red tarda en estar lista.
 - **Contraseña cifrada** con DPAPI de Windows, o sin guardar: tú eliges.
+- **Privada**: la unidad solo es accesible para tu usuario de Windows, no para otros usuarios del mismo PC.
 - **Ligero**: un único `.exe` de unos 100 KB que se instala solo, sin dependencias aparte de WinFsp.
 
 ## Requisitos
@@ -117,6 +118,10 @@ El proyecto está preparado para la firma gratuita de [SignPath Foundation](http
 - Las fechas de modificación las pone el servidor al subir: WebDAV no permite fijarlas.
 - Los permisos de Windows (ACL) no se trasladan al NAS: valen los permisos de tu usuario en el NAS.
 - Sin conexión, la unidad no está disponible: no hay modo offline, por diseño.
+
+## Seguridad
+
+La unidad solo es accesible para tu usuario, la contraseña se guarda cifrada (o no se guarda), las conexiones usan TLS 1.2/1.3 con validación de certificado y los certificados autofirmados se fijan por su huella. El detalle, los límites conocidos y cómo avisar de un fallo están en [SECURITY.md](SECURITY.md).
 
 ## Privacidad
 

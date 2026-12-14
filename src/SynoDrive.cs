@@ -19,8 +19,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Monta el WebDAV de un Synology como unidad de Windows")]
 [assembly: AssemblyProduct("SynoDrive")]
 [assembly: AssemblyCopyright("Licencia MIT")]
-[assembly: AssemblyVersion("3.2.0.0")]
-[assembly: AssemblyFileVersion("3.2.0.0")]
+[assembly: AssemblyVersion("3.2.1.0")]
+[assembly: AssemblyFileVersion("3.2.1.0")]
 
 namespace SynoDrive
 {
@@ -36,6 +36,9 @@ namespace SynoDrive
         public bool StartWithWindows = true;
         public bool OpenExplorerOnMount = true;
         public bool IgnoreCertErrors = false;
+        // Huella SHA-256 del certificado autofirmado aceptado. Con "aceptar autofirmados" solo se admite ESTE
+        // certificado: si cambia (posible suplantación), la conexión se rechaza. Se fija en la primera conexión.
+        public string CertPin = "";
 
         // En modo portable (--portable) la configuración va en la carpeta "data" junto al .exe.
         public static string PortableDir;
@@ -90,11 +93,31 @@ namespace SynoDrive
             string s = Server.Trim();
             if (!s.Contains("://")) s = "https://" + s;
             var u = new Uri(s);
+            if (u.Scheme != Uri.UriSchemeHttp && u.Scheme != Uri.UriSchemeHttps) throw new UriFormatException("Solo http o https");
             string p = (u.AbsolutePath.TrimEnd('/') + "/" + (RemotePath ?? "").Trim().Trim('/')).TrimEnd('/');
-            return u.GetLeftPart(UriPartial.Authority) + p;
+            // se reconstruye sin "usuario:contraseña@" para que nunca acabe en la URL ni en el registro
+            string host = u.HostNameType == UriHostNameType.IPv6 ? "[" + u.DnsSafeHost + "]" : u.Host;
+            return u.Scheme + "://" + host + (u.IsDefaultPort ? "" : ":" + u.Port) + p;
         }
 
-        public DavClient Client() { return new DavClient(Url(), User, Password, IgnoreCertErrors); }
+        // true si la conexión va sin cifrar (http) a un servidor que no parece de la red local
+        public bool IsInsecureRemote()
+        {
+            var u = new Uri(Url());
+            if (u.Scheme == Uri.UriSchemeHttps) return false;
+            string h = u.Host.ToLowerInvariant();
+            System.Net.IPAddress ip;
+            if (System.Net.IPAddress.TryParse(h.Trim('[', ']'), out ip))
+            {
+                if (System.Net.IPAddress.IsLoopback(ip)) return false;
+                if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6) return !(ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || h.Trim('[').StartsWith("fd") || h.Trim('[').StartsWith("fc"));
+                var b = ip.GetAddressBytes();
+                return !(b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) || (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254));
+            }
+            return !(h == "localhost" || !h.Contains(".") || h.EndsWith(".local") || h.EndsWith(".lan") || h.EndsWith(".home.arpa"));
+        }
+
+        public DavClient Client() { return new DavClient(Url(), User, Password, IgnoreCertErrors, CertPin); }
     }
 
     // ---------- WinFsp (driver) ----------
@@ -286,7 +309,8 @@ namespace SynoDrive
         {
             try
             {
-                ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+                try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)(3072 | 12288); }
+                catch (NotSupportedException) { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; }
                 Ui(() => status.Text = "Buscando la última versión de WinFsp…");
                 string json;
                 using (var wc = new WebClient())
@@ -296,7 +320,8 @@ namespace SynoDrive
                 }
                 var m = Regex.Match(json, "\"browser_download_url\"\\s*:\\s*\"(https://github\\.com/winfsp/winfsp/releases/download/[^\"]+\\.msi)\"");
                 if (!m.Success) throw new Exception("No se encontró el instalador de WinFsp.");
-                string dir = Path.Combine(Path.GetTempPath(), "SynoDrive-setup");
+                // carpeta temporal con nombre aleatorio: otro programa no puede dejar preparado un archivo ahí
+                string dir = Path.Combine(Path.GetTempPath(), "SynoDrive-setup-" + Guid.NewGuid().ToString("N"));
                 Directory.CreateDirectory(dir);
                 string msi = Path.Combine(dir, "winfsp.msi");
                 Ui(() => status.Text = "Descargando WinFsp…");
@@ -310,9 +335,15 @@ namespace SynoDrive
                     done.WaitOne();
                     if (err != null) throw err;
                 }
+                // Antes de ejecutar nada: la descarga debe llevar la firma digital válida del autor de WinFsp.
+                Ui(() => status.Text = "Comprobando la firma digital de WinFsp…");
+                string why = Authenticode.Check(msi, "NAVIMATICS");
+                if (why != null) { try { File.Delete(msi); } catch { } throw new Exception("la descarga no ha pasado la comprobación de firma (" + why + ")."); }
                 Ui(() => status.Text = "Instalando WinFsp… acepta el aviso de Windows.");
-                var p = Process.Start(new ProcessStartInfo("msiexec.exe", "/i \"" + msi + "\" /passive /norestart") { UseShellExecute = true, Verb = "runas" });
+                // Sin "runas": es Windows Installer quien pide permiso, mostrando el editor verificado del paquete.
+                var p = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "msiexec.exe"), "/i \"" + msi + "\" /passive /norestart") { UseShellExecute = false });
                 p.WaitForExit();
+                try { Directory.Delete(dir, true); } catch { }
                 if (!WinFsp.Installed) throw new Exception("La instalación no se completó (código " + p.ExitCode + ").");
                 Ui(() => { DialogResult = DialogResult.OK; Close(); });
             }
@@ -442,7 +473,18 @@ namespace SynoDrive
         {
             if (!c.IsComplete) { MessageBox.Show(this, "Rellena el servidor y el usuario.", "SynoDrive"); return false; }
             if (c.Password.Length == 0) { MessageBox.Show(this, "Escribe la contraseña.", "SynoDrive"); return false; }
-            try { c.Url(); } catch { MessageBox.Show(this, "La dirección del servidor no es válida.", "SynoDrive"); return false; }
+            try { c.Url(); } catch { MessageBox.Show(this, "La dirección del servidor no es válida. Debe empezar por https:// o http://.", "SynoDrive"); return false; }
+            return true;
+        }
+
+        // Avisos de seguridad que el usuario debe aceptar a sabiendas antes de guardar.
+        bool ConfirmRisks(Config c)
+        {
+            if (c.IsInsecureRemote() && MessageBox.Show(this,
+                "Vas a conectar por http:// (sin cifrar) a un servidor que no parece estar en tu red local.\n\n" +
+                "Tu contraseña y tus archivos viajarían sin protección y cualquiera en el camino podría leerlos.\n" +
+                "Lo seguro es usar https:// (puerto 5006 en Synology).\n\n¿Continuar de todos modos?",
+                "SynoDrive - Conexión sin cifrar", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return false;
             return true;
         }
 
@@ -465,7 +507,7 @@ namespace SynoDrive
         void OnOk(object s, EventArgs e)
         {
             var c = Build();
-            if (!CheckInput(c)) return;
+            if (!CheckInput(c) || !ConfirmRisks(c)) return;
             Result = c;
             DialogResult = DialogResult.OK;
         }
@@ -566,12 +608,12 @@ namespace SynoDrive
             var c = cfg;
             new Thread(() =>
             {
-                string err = null; object h = null;
+                string err = null; object h = null; DavClient dav = null;
                 string drive = c.DriveLetter.ToUpper() + ":";
                 if (Directory.Exists(drive + "\\")) err = "La letra " + drive + " ya está en uso. Elige otra en la configuración.";
                 else
                 {
-                    var dav = c.Client();
+                    dav = c.Client();
                     for (int i = 0; i < 5; i++) // al arrancar Windows la red puede tardar
                     {
                         err = FsMount.Check(dav);
@@ -590,6 +632,13 @@ namespace SynoDrive
                     host = h;
                     if (err == null)
                     {
+                        if (c.IgnoreCertErrors && string.IsNullOrEmpty(c.CertPin) && dav != null && dav.SeenThumbprint != null)
+                        {
+                            // primera conexión con certificado autofirmado: se fija para detectar cambios futuros
+                            c.CertPin = dav.SeenThumbprint;
+                            try { c.Save(); } catch { }
+                            Log.W("Certificado autofirmado aceptado y fijado (SHA-256 " + c.CertPin + ")");
+                        }
                         SetState("Conectada en " + drive);
                         tray.ShowBalloonTip(2500, "SynoDrive", (string.IsNullOrEmpty(c.Label) ? "Synology" : c.Label) + " está en " + drive, ToolTipIcon.Info);
                         if (openAfter) OpenDrive();
@@ -657,6 +706,58 @@ namespace SynoDrive
                 SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
                 Application.Run(new App());
             }
+        }
+    }
+
+    // ---------- Comprobación de firma digital (Authenticode) ----------
+    static class Authenticode
+    {
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        struct WINTRUST_FILE_INFO { public int cbStruct; public string pcwszFilePath; public IntPtr hFile; public IntPtr pgKnownSubject; }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct WINTRUST_DATA
+        {
+            public int cbStruct; public IntPtr pPolicyCallbackData, pSIPClientData;
+            public int dwUIChoice, fdwRevocationChecks, dwUnionChoice;
+            public IntPtr pFile;
+            public int dwStateAction; public IntPtr hWVTStateData, pwszURLReference;
+            public int dwProvFlags, dwUIContext; public IntPtr pSignatureSettings;
+        }
+
+        [System.Runtime.InteropServices.DllImport("wintrust.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        static extern int WinVerifyTrust(IntPtr hwnd, ref Guid action, ref WINTRUST_DATA data);
+
+        // Devuelve null si el archivo tiene una firma válida y de confianza cuyo titular contiene expectedSigner;
+        // si no, el motivo.
+        public static string Check(string path, string expectedSigner)
+        {
+            var file = new WINTRUST_FILE_INFO { cbStruct = System.Runtime.InteropServices.Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)), pcwszFilePath = path };
+            IntPtr pFile = System.Runtime.InteropServices.Marshal.AllocHGlobal(file.cbStruct);
+            try
+            {
+                System.Runtime.InteropServices.Marshal.StructureToPtr(file, pFile, false);
+                var data = new WINTRUST_DATA
+                {
+                    cbStruct = System.Runtime.InteropServices.Marshal.SizeOf(typeof(WINTRUST_DATA)),
+                    dwUIChoice = 2,          // sin interfaz
+                    fdwRevocationChecks = 0,
+                    dwUnionChoice = 1,       // archivo
+                    pFile = pFile,
+                    dwProvFlags = 0x80       // comprobar revocación de toda la cadena salvo la raíz
+                };
+                var action = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE"); // WINTRUST_ACTION_GENERIC_VERIFY_V2
+                int r = WinVerifyTrust(IntPtr.Zero, ref action, ref data);
+                if (r != 0) return "firma no válida, código 0x" + r.ToString("X8");
+            }
+            finally
+            {
+                System.Runtime.InteropServices.Marshal.DestroyStructure(pFile, typeof(WINTRUST_FILE_INFO));
+                System.Runtime.InteropServices.Marshal.FreeHGlobal(pFile);
+            }
+            string subject = System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(path).Subject;
+            if (subject.IndexOf("O=" + expectedSigner, StringComparison.OrdinalIgnoreCase) < 0) return "firmado por otro editor: " + subject;
+            return null;
         }
     }
 
