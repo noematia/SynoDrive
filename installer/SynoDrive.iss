@@ -82,8 +82,9 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usPostUninstall then
-    if MsgBox('¿Borrar también tu configuración de SynoDrive (servidor, usuario y contraseña)?' + #13#10#13#10 +
+    // SuppressibleMsgBox: en desinstalación silenciosa (/SUPPRESSMSGBOXES) responde "No" sin esperar
+    if SuppressibleMsgBox('¿Borrar también tu configuración de SynoDrive (servidor, usuario y contraseña)?' + #13#10#13#10 +
               'Si vas a volver a instalarlo, elige No para conservarla.',
-              mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+              mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
       DelTree(ExpandConstant('{localappdata}\SynoDrive'), True, True, True);
 end;
