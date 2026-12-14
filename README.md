@@ -1,0 +1,93 @@
+<p align="center"><img src="assets/icon.ico" width="96" alt="SynoDrive"></p>
+
+<h1 align="center">SynoDrive</h1>
+
+<p align="center"><b>Tu NAS (WebDAV) como una unidad más de Windows. Gratis, libre y sin anuncios.</b></p>
+
+---
+
+SynoDrive monta una carpeta WebDAV —por ejemplo la de un Synology— como una letra de unidad (`Z:`) en el Explorador de Windows. Se usa igual que un disco USB: copias, arrastras, abres y guardas archivos directamente.
+
+## Características
+
+- **Escritura directa, como un disco**: cuando el Explorador termina de copiar, el archivo **ya está en el NAS**. No hay caché de subida ni colas en segundo plano.
+- **Progreso real**: la ventana de copia de Windows avanza a la velocidad real de la red.
+- **Sin límites de WebDAV de Windows**: no tiene el tope de 50 MB del cliente WebDAV integrado ni sus problemas de autenticación.
+- **Funciona con cualquier programa**: Office, editores de imagen o de vídeo… Si un programa escribe en desorden, SynoDrive guarda el archivo completo en el NAS al guardar o al cerrar.
+- **Icono en la bandeja**: abrir, reconectar, desconectar y configurar con un clic.
+- **Arranque con Windows** opcional, con reintentos si la red tarda en estar lista.
+- **Contraseña cifrada** con DPAPI de Windows: solo tu usuario, en tu PC, puede leerla.
+- **Ligero**: un único `.exe` de menos de 100 KB, sin instalador ni dependencias aparte de WinFsp.
+
+## Requisitos
+
+- Windows 10 u 11 x64, con .NET Framework 4.x (ya viene con Windows). En ARM64 debería funcionar, pero no se ha probado.
+- [WinFsp](https://winfsp.dev), el driver de sistemas de archivos. **SynoDrive lo instala por ti** la primera vez si no lo tienes.
+- Un servidor WebDAV. En Synology: *Centro de paquetes → WebDAV Server*, y activa HTTPS (puerto 5006) o HTTP (puerto 5005).
+
+## Uso
+
+1. Descarga `SynoDrive.exe` de [Releases](../../releases) y ábrelo.
+2. Rellena el servidor (`https://tunas.synology.me:5006`), el usuario y la contraseña, y elige una letra de unidad.
+3. Pulsa **Probar conexión** y luego **Guardar y conectar**.
+
+La configuración se guarda en `%LOCALAPPDATA%\SynoDrive\config.xml` y el registro de actividad en `%LOCALAPPDATA%\SynoDrive\synodrive.log`.
+
+## Cómo funciona
+
+```
+Explorador / programas
+        │  (llamadas normales de archivos)
+        ▼
+   WinFsp (driver)  ──►  SynoFs (src/SynoFs.cs)  ──►  WebDAV (HTTP/HTTPS)  ──►  NAS
+```
+
+- **Copias**: el Explorador indica primero el tamaño final del archivo. SynoFs abre una subida `PUT` con ese tamaño y envía los datos al NAS a medida que llegan; las escrituras que llegan en desorden se reordenan. La última escritura no termina hasta que el NAS confirma el archivo, y si falla, el Explorador muestra el error.
+- **Edición** (escrituras en desorden): se trabaja sobre un temporal y el archivo completo se sube de forma síncrona al guardar (`Flush`) o al cerrar.
+- **Lectura**: por rangos HTTP (`Range`), con bloques de 4 MB.
+- **Listados**: `PROPFIND`, con caché de 5 segundos.
+
+## Compilar
+
+No hace falta Visual Studio: se usa el compilador de C# que trae Windows.
+
+```bat
+build.bat
+```
+
+El resultado queda en `bin\SynoDrive.exe`. Necesitas WinFsp instalado, porque se enlaza con su `winfsp-msil.dll`.
+
+### Pruebas
+
+`tests\run-tests.ps1` monta un servidor WebDAV local con la velocidad limitada (usa [rclone](https://rclone.org) `serve webdav`) y comprueba copias síncronas, integridad, carpetas, renombrados, borrados y escrituras aleatorias:
+
+```powershell
+powershell -File tests\run-tests.ps1 -Rclone C:\ruta\rclone.exe -Work C:\temp\synodrive-test
+```
+
+Antes, compila el programa de prueba:
+
+```bat
+%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /codepage:65001 /out:tests\MountTest.exe /r:"C:\Program Files (x86)\WinFsp\bin\winfsp-msil.dll" /r:System.Security.dll /r:System.Core.dll /r:System.Xml.dll tests\MountTest.cs src\SynoFs.cs
+```
+
+## Estructura
+
+| Ruta | Contenido |
+|---|---|
+| `src/SynoDrive.cs` | Interfaz: bandeja, configuración, instalación de WinFsp |
+| `src/SynoFs.cs` | Cliente WebDAV y sistema de archivos sobre WinFsp |
+| `assets/icon.ico` | Icono (generado con `tools/make-icon.ps1`) |
+| `tests/` | Herramienta de montaje sin interfaz y pruebas de extremo a extremo |
+
+## Limitaciones conocidas
+
+- Las fechas de modificación las pone el servidor al subir: WebDAV no permite fijarlas.
+- Los permisos de Windows (ACL) no se trasladan al NAS: valen los permisos de tu usuario en el NAS.
+- Sin conexión, la unidad no está disponible: no hay modo offline, por diseño.
+
+## Licencia
+
+[MIT](LICENSE). WinFsp es © Bill Zissimopoulos y se distribuye bajo GPLv3 con excepción FLOSS, que permite usarlo desde programas de código abierto como este.
+
+Proyecto independiente, sin relación con Synology Inc. "Synology" es una marca registrada de su titular.
