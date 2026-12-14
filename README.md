@@ -60,8 +60,9 @@ Explorador / programas
 
 - **Copias**: el Explorador indica primero el tamaño final del archivo. SynoFs abre una subida `PUT` con ese tamaño y envía los datos al NAS a medida que llegan; las escrituras que llegan en desorden se reordenan. La última escritura no termina hasta que el NAS confirma el archivo, y si falla, el Explorador muestra el error.
 - **Edición** (escrituras en desorden): se trabaja sobre un temporal y el archivo completo se sube de forma síncrona al guardar (`Flush`) o al cerrar.
-- **Lectura**: por rangos HTTP (`Range`), con bloques de 4 MB.
-- **Listados**: `PROPFIND`, con caché de 5 segundos.
+- **Lectura**: en streaming con descarga anticipada. Se mantiene una petición abierta que va por delante de lo que el programa lee; la ventana de adelanto crece mientras la lectura es secuencial (copiar, reproducir) y se queda pequeña si el programa solo da saltos.
+- **Archivos pequeños**: al leer varios seguidos de una carpeta (fotos, miniaturas), los siguientes se descargan por adelantado a memoria, en el orden por nombre del Explorador.
+- **Listados**: `PROPFIND`, guardados en memoria unos segundos (3 s al mostrar una carpeta, 15 s al abrir archivos por su ruta). Lo que cambias desde SynoDrive se refleja al instante.
 
 ## Compilar
 
@@ -85,6 +86,14 @@ Antes, compila el programa de prueba:
 
 ```bat
 %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe /codepage:65001 /out:tests\MountTest.exe /r:"C:\Program Files (x86)\WinFsp\bin\winfsp-msil.dll" /r:System.Security.dll /r:System.Core.dll /r:System.Xml.dll tests\MountTest.cs src\SynoFs.cs
+```
+
+### Medir el rendimiento
+
+`tests\bench.ps1` mide lectura y listados. Con `-LatencyMs 15` añade un "ping" de 30 ms mediante `tests\LagProxy.cs`, para simular un NAS al que se accede por Internet o VPN:
+
+```powershell
+powershell -File tests\bench.ps1 -Rclone C:\ruta\rclone.exe -Work C:\temp\synodrive-bench -LatencyMs 15
 ```
 
 ### Publicar una versión
@@ -118,6 +127,7 @@ El proyecto está preparado para la firma gratuita de [SignPath Foundation](http
 - Las fechas de modificación las pone el servidor al subir: WebDAV no permite fijarlas.
 - Los permisos de Windows (ACL) no se trasladan al NAS: valen los permisos de tu usuario en el NAS.
 - Sin conexión, la unidad no está disponible: no hay modo offline, por diseño.
+- Los cambios hechos en el NAS desde otro equipo pueden tardar unos segundos en verse (hasta 15 s).
 
 ## Seguridad
 

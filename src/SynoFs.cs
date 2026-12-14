@@ -5,6 +5,7 @@
 //  - Escrituras aleatorias (Office, etc.): se trabaja sobre una copia temporal y se sube al guardar (Flush) o al cerrar.
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -67,7 +68,8 @@ namespace SynoDrive
             // Solo TLS 1.2 y 1.3 (TLS 1.0/1.1 están obsoletos). 12288 = TLS 1.3, no existe en .NET antiguos.
             try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)(3072 | 12288); }
             catch (NotSupportedException) { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; }
-            ServicePointManager.DefaultConnectionLimit = 32;
+            ServicePointManager.DefaultConnectionLimit = 128;   // lecturas en streaming + peticiones de listado a la vez
+            ServicePointManager.UseNagleAlgorithm = false;       // sin esperas de ~200 ms en peticiones pequeñas (PROPFIND)
             ServicePointManager.Expect100Continue = false;
         }
 
@@ -309,6 +311,31 @@ namespace SynoDrive
             }
         }
 
+        // Abre una lectura continua desde off hasta el final del archivo. Devuelve null si off está más allá del final.
+        public Stream OpenRead(string path, long off, out HttpWebRequest req)
+        {
+            var r = Req("GET", Url(path, false));
+            if (off > 0) r.AddRange(off);
+            req = r;
+            try
+            {
+                var resp = (HttpWebResponse)r.GetResponse();
+                try
+                {
+                    Require2xx(resp, "GET " + path);
+                    var s = resp.GetResponseStream();
+                    if (resp.StatusCode == HttpStatusCode.OK && off > 0) Skip(s, off); // el servidor ignoró el Range
+                    return s;
+                }
+                catch { resp.Close(); throw; }
+            }
+            catch (WebException we)
+            {
+                if (StatusOf(we) == 416) { we.Response.Close(); return null; }
+                throw Map(we, "GET " + path);
+            }
+        }
+
         static void Skip(Stream s, long n)
         {
             var b = new byte[65536];
@@ -456,10 +483,175 @@ namespace SynoDrive
         public HttpWebRequest Req;
         public Stream Body;
 
-        // caché de lectura remota
-        public byte[] RBuf;
-        public long ROff = -1;
-        public int RLen;
+        // lecturas remotas en streaming (hasta 2 posiciones a la vez, p. ej. un vídeo y su índice)
+        public List<RemoteReader> Readers = new List<RemoteReader>();
+        public byte[] SendBuf;    // búfer reutilizable para la subida
+    }
+
+    // ---------------- Lectura anticipada en streaming ----------------
+    // Mantiene UNA petición GET abierta y va descargando por delante de lo que la aplicación lee, en un hilo aparte.
+    // Así una lectura secuencial (copiar, reproducir) no paga una petición nueva por bloque ni espera a la red en cada
+    // lectura. La ventana de adelanto empieza pequeña y crece mientras la lectura siga siendo secuencial, para no
+    // descargar de más cuando un programa solo da saltos.
+    class RemoteReader
+    {
+        const int Chunk = 512 * 1024;
+        // KeepBehind y JumpAhead amplios: el copiador de Windows lanza varias lecturas a la vez y llegan en desorden.
+        const long MinAhead = 2L << 20, MaxAhead = 32L << 20, KeepBehind = 8L << 20, JumpAhead = 16L << 20, SmallFile = 8L << 20;
+        const int MaxLive = 24;   // conexiones de lectura abiertas a la vez en total
+        static readonly LinkedList<RemoteReader> live = new LinkedList<RemoteReader>();
+
+        readonly object L = new object();
+        readonly DavClient dav;
+        readonly string path;
+        readonly long size;
+        readonly bool keepAll;
+        readonly List<KeyValuePair<long, byte[]>> chunks = new List<KeyValuePair<long, byte[]>>(); // (offset, datos)
+        readonly List<int> lens = new List<int>();
+        readonly Stack<byte[]> free = new Stack<byte[]>();
+        long fetched;        // siguiente byte que descargará el hilo
+        long want;           // hasta dónde necesita llegar el lector
+        long lastEnd = -1;   // final de la última lectura (para detectar lectura secuencial)
+        long ahead = MinAhead;
+        bool eof, stop;
+        Exception error;
+        HttpWebRequest req;
+        public long LastUse;
+
+        public RemoteReader(DavClient dav, string path, long size, long start)
+        {
+            this.dav = dav; this.path = path; this.size = size;
+            keepAll = size <= SmallFile;
+            if (keepAll) { start = 0; ahead = SmallFile; }   // archivos pequeños: se bajan enteros de una vez
+            fetched = start; want = start;
+            LastUse = Stopwatch.GetTimestamp();
+            List<RemoteReader> evict = null;
+            lock (live)
+            {
+                live.AddLast(this);
+                while (live.Count > MaxLive)
+                {
+                    RemoteReader oldest = null;
+                    foreach (var r in live) if (r != this && (oldest == null || r.LastUse < oldest.LastUse)) oldest = r;
+                    if (oldest == null) break;
+                    live.Remove(oldest);
+                    (evict ?? (evict = new List<RemoteReader>())).Add(oldest);
+                }
+            }
+            if (evict != null) foreach (var r in evict) r.Dispose();
+            new Thread(Pump) { IsBackground = true, Name = "SynoDrive lectura" }.Start();
+        }
+
+        public bool Dead { get { lock (L) return stop || error != null; } }
+
+        long Low { get { return chunks.Count > 0 ? chunks[0].Key : fetched; } }
+
+        public bool Covers(long off)
+        {
+            lock (L)
+            {
+                if (stop || error != null) return false;
+                if (off < Low) return false;
+                return eof ? off <= fetched : off <= fetched + JumpAhead;
+            }
+        }
+
+        void Pump()
+        {
+            Stream s = null;
+            try
+            {
+                long start; lock (L) start = fetched;
+                HttpWebRequest r;
+                s = dav.OpenRead(path, start, out r);
+                lock (L) { req = r; if (stop) return; }
+                if (s == null) { lock (L) { eof = true; Monitor.PulseAll(L); } return; }
+                while (true)
+                {
+                    byte[] buf;
+                    lock (L)
+                    {
+                        // pausa cuando ya hay suficiente descargado por delante (la conexión queda en espera)
+                        while (!stop && fetched >= want + ahead) Monitor.Wait(L);
+                        if (stop) return;
+                        buf = free.Count > 0 ? free.Pop() : new byte[Chunk];
+                    }
+                    int k = 0, n;
+                    while (k < Chunk && (n = s.Read(buf, k, Chunk - k)) > 0) k += n;
+                    lock (L)
+                    {
+                        if (k > 0) { chunks.Add(new KeyValuePair<long, byte[]>(fetched, buf)); lens.Add(k); fetched += k; }
+                        if (k < Chunk) eof = true;
+                        Monitor.PulseAll(L);
+                        if (eof) return;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (L) { if (!stop) error = ex; Monitor.PulseAll(L); }
+            }
+            finally
+            {
+                if (s != null) { try { if (!eof && req != null) req.Abort(); s.Dispose(); } catch { } }
+                lock (live) live.Remove(this);
+            }
+        }
+
+        // Copia hasta len bytes desde off. Devuelve los bytes copiados (0 = fin de archivo). Lanza si falla la red.
+        public int Read(long off, IntPtr dest, int len)
+        {
+            lock (L)
+            {
+                LastUse = Stopwatch.GetTimestamp();
+                if (off == lastEnd) ahead = Math.Min(MaxAhead, ahead * 2);   // secuencial: adelantar más
+                long end = Math.Min(off + len, size);
+                if (end > want) { want = end; Monitor.PulseAll(L); }
+                while (fetched < end && !eof && error == null && !stop) Monitor.Wait(L);
+                if (fetched < end && error != null)
+                {
+                    var de = error as DavException;
+                    if (de != null) throw de;
+                    throw new DavException(DavClient.ST_NETWORK, "GET " + path + ": " + error.Message);
+                }
+                if (stop && fetched < end) throw new DavException(DavClient.ST_NETWORK, "GET " + path + ": lectura cancelada");
+                int done = 0;
+                for (int i = 0; i < chunks.Count && done < len; i++)
+                {
+                    long co = chunks[i].Key; int cl = lens[i];
+                    long pos = off + done;
+                    if (pos < co) break;
+                    if (pos >= co + cl) continue;
+                    int k = (int)Math.Min(len - done, co + cl - pos);
+                    Marshal.Copy(chunks[i].Value, (int)(pos - co), IntPtr.Add(dest, done), k);
+                    done += k;
+                }
+                lastEnd = off + done;
+                if (!keepAll)
+                {
+                    // soltar lo ya leído (se conserva un poco por si el programa retrocede)
+                    while (chunks.Count > 0 && chunks[0].Key + lens[0] <= off - KeepBehind)
+                    {
+                        if (free.Count < 8) free.Push(chunks[0].Value);
+                        chunks.RemoveAt(0); lens.RemoveAt(0);
+                    }
+                }
+                Monitor.PulseAll(L);
+                return done;
+            }
+        }
+
+        public void Dispose()
+        {
+            lock (L)
+            {
+                if (stop) return;
+                stop = true;
+                chunks.Clear(); lens.Clear(); free.Clear();
+                if (req != null && !eof) { try { req.Abort(); } catch { } }
+                Monitor.PulseAll(L);
+            }
+        }
     }
 
     class Handle
@@ -477,7 +669,10 @@ namespace SynoDrive
         readonly Dictionary<string, Node> open = new Dictionary<string, Node>(StringComparer.OrdinalIgnoreCase);
         readonly Dictionary<string, KeyValuePair<DateTime, Dictionary<string, DavEntry>>> dirs =
             new Dictionary<string, KeyValuePair<DateTime, Dictionary<string, DavEntry>>>(StringComparer.OrdinalIgnoreCase);
-        static readonly TimeSpan DirTtl = TimeSpan.FromSeconds(5);
+        // Caducidad de los listados en memoria. Los cambios hechos desde SynoDrive invalidan la caché al instante;
+        // estos plazos solo afectan a cambios hechos desde otro equipo.
+        const double StatAge = 15;   // para abrir/consultar archivos por su ruta
+        const double EnumAge = 3;    // al mostrar una carpeta (el Explorador la enumera varias veces seguidas)
         static byte[] defaultSd;
         long quotaTotal = 1L << 40, quotaFree = 1L << 40;
         DateTime quotaAt = DateTime.MinValue;
@@ -524,12 +719,12 @@ namespace SynoDrive
         static FileInfo Info(DavEntry e) { return Info(e.IsDir, e.Size, e.Created, e.Modified, e.Modified, SpecialAttrs(e.Name)); }
         static FileInfo Info(Node n) { return Info(n.IsDir, n.Size, n.Created, n.Modified, n.Accessed, n.ExtraAttrs); }
 
-        Dictionary<string, DavEntry> List(string dir, bool force)
+        Dictionary<string, DavEntry> List(string dir, double maxAgeSeconds)
         {
             lock (sync)
             {
                 KeyValuePair<DateTime, Dictionary<string, DavEntry>> c;
-                if (!force && dirs.TryGetValue(dir, out c) && DateTime.UtcNow - c.Key < DirTtl) return c.Value;
+                if (maxAgeSeconds > 0 && dirs.TryGetValue(dir, out c) && (DateTime.UtcNow - c.Key).TotalSeconds < maxAgeSeconds) return c.Value;
             }
             var list = dav.PropFind(dir, 1, true);
             var d = new Dictionary<string, DavEntry>(StringComparer.OrdinalIgnoreCase);
@@ -544,6 +739,7 @@ namespace SynoDrive
             {
                 dirs.Remove(Parent(path));
                 foreach (var k in dirs.Keys.Where(k => Under(k, path)).ToList()) dirs.Remove(k);
+                preGen++; foreach (var k in pre.Keys.Where(k => Under(k, path)).ToList()) { preBytes -= pre[k].Data.Length; pre.Remove(k); }
             }
         }
 
@@ -558,7 +754,7 @@ namespace SynoDrive
                     return new DavEntry { Name = NameOf(path), IsDir = n.IsDir, Size = n.Size, Created = n.Created, Modified = n.Modified };
             }
             Dictionary<string, DavEntry> d;
-            try { d = List(Parent(path), false); }
+            try { d = List(Parent(path), StatAge); }
             catch (DavException ex)
             {
                 if (ex.Status == STATUS_OBJECT_NAME_NOT_FOUND) throw new DavException(STATUS_OBJECT_PATH_NOT_FOUND, ex.Message);
@@ -585,7 +781,7 @@ namespace SynoDrive
                 try
                 {
                     DavEntry e;
-                    if (List(cur, false).TryGetValue(part, out e)) name = e.Name;
+                    if (List(cur, StatAge).TryGetValue(part, out e)) name = e.Name;
                     else
                     {
                         Node on;
@@ -620,6 +816,137 @@ namespace SynoDrive
             catch (IOException ex) { Log.W("ERROR E/S local: " + ex.Message); return STATUS_IO_DEVICE_ERROR; }
         }
 
+        // ---- precarga de archivos pequeños ----
+        // Al leer varios archivos seguidos de una carpeta (fotos, miniaturas, documentos), cada uno cuesta un viaje de
+        // ida y vuelta al NAS. Cuando se detecta ese patrón, los siguientes de la carpeta (en el orden por nombre del
+        // Explorador) se descargan por adelantado a memoria, y al abrirlos ya están aquí.
+        class Pre { public byte[] Data; public long Size; public DateTime Mod, At; }
+        const long PreMaxFile = 2L << 20, PreMaxTotal = 96L << 20;
+        const int PreCount = 6;
+        const double PreAge = 30;
+        readonly Dictionary<string, Pre> pre = new Dictionary<string, Pre>(StringComparer.OrdinalIgnoreCase);
+        readonly HashSet<string> preBusy = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly System.Runtime.CompilerServices.ConditionalWeakTable<Dictionary<string, DavEntry>, string[]> preOrder =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<Dictionary<string, DavEntry>, string[]>();
+        long preBytes; int preGen;   // preGen cambia con cada modificación: descarta precargas que estuvieran en curso
+        string lastSmallDir; DateTime lastSmallAt;
+
+        class NaturalOrder : IComparer<string>
+        {
+            [DllImport("shlwapi.dll", CharSet = CharSet.Unicode)] static extern int StrCmpLogicalW(string a, string b);
+            public static readonly NaturalOrder I = new NaturalOrder();
+            public int Compare(string a, string b) { return StrCmpLogicalW(a, b); }
+        }
+
+        // Devuelve los bytes servidos desde la precarga, o -1 si el archivo no está precargado.
+        int ReadPrefetched(Node n, long off, IntPtr buffer, uint length)
+        {
+            if (n.IsDir || n.Size <= 0 || n.Size > PreMaxFile) return -1;
+            Pre p; string dir = null; bool trigger = false;
+            lock (sync)
+            {
+                if (off == 0)
+                {
+                    dir = Parent(n.Path);
+                    var now = DateTime.UtcNow;
+                    trigger = dir.Equals(lastSmallDir, StringComparison.OrdinalIgnoreCase) && (now - lastSmallAt).TotalSeconds < 10;
+                    lastSmallDir = dir; lastSmallAt = now;
+                }
+                if (!pre.TryGetValue(n.Path, out p) || p.Size != n.Size || p.Mod != n.Modified || (DateTime.UtcNow - p.At).TotalSeconds > PreAge) p = null;
+            }
+            if (trigger) { string name = NameOf(n.Path); ThreadPool.QueueUserWorkItem(_ => SchedulePrefetch(dir, name)); }
+            if (p == null) return -1;
+            if (off >= p.Data.Length) return 0;
+            int k = (int)Math.Min(length, p.Data.Length - off);
+            Marshal.Copy(p.Data, (int)off, buffer, k);
+            return k;
+        }
+
+        void SchedulePrefetch(string dir, string name)
+        {
+            try
+            {
+                var d = List(dir, StatAge);
+                var names = preOrder.GetValue(d, x => x.Values.Where(e => !e.IsDir && e.Size > 0 && e.Size <= PreMaxFile)
+                    .Select(e => e.Name).OrderBy(s => s, NaturalOrder.I).ToArray());
+                int i = Array.BinarySearch(names, name, NaturalOrder.I);
+                if (i < 0) i = ~i - 1;
+                for (int j = i + 1; j < names.Length && j <= i + PreCount; j++)
+                {
+                    DavEntry e;
+                    if (!d.TryGetValue(names[j], out e)) continue;
+                    string path = Join(dir, e.Name); int gen;
+                    lock (sync)
+                    {
+                        Pre p;
+                        if (preBusy.Contains(path) || open.ContainsKey(path)) continue;
+                        if (pre.TryGetValue(path, out p) && p.Size == e.Size && p.Mod == e.Modified && (DateTime.UtcNow - p.At).TotalSeconds < PreAge) continue;
+                        preBusy.Add(path); gen = preGen;
+                    }
+                    var entry = e;
+                    ThreadPool.QueueUserWorkItem(_ => Prefetch(path, entry, gen));
+                }
+            }
+            catch { }
+        }
+
+        void Prefetch(string path, DavEntry e, int gen)
+        {
+            try
+            {
+                HttpWebRequest r;
+                using (var s = dav.OpenRead(path, 0, out r))
+                {
+                    if (s == null) return;
+                    var buf = new byte[e.Size];
+                    int k = 0, n;
+                    while (k < buf.Length && (n = s.Read(buf, k, buf.Length - k)) > 0) k += n;
+                    if (k != buf.Length || s.ReadByte() != -1) return;   // el tamaño no coincide con el listado: no fiarse
+                    lock (sync)
+                    {
+                        Pre old;
+                        if (gen != preGen) return;   // hubo cambios mientras se descargaba
+                        if (pre.TryGetValue(path, out old)) preBytes -= old.Data.Length;
+                        pre[path] = new Pre { Data = buf, Size = e.Size, Mod = e.Modified, At = DateTime.UtcNow };
+                        preBytes += buf.Length;
+                        while (preBytes > PreMaxTotal && pre.Count > 1)
+                        {
+                            string oldest = null; DateTime at = DateTime.MaxValue;
+                            foreach (var kv in pre) if (kv.Value.At < at && kv.Key != path) { at = kv.Value.At; oldest = kv.Key; }
+                            if (oldest == null) break;
+                            preBytes -= pre[oldest].Data.Length; pre.Remove(oldest);
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally { lock (sync) preBusy.Remove(path); }
+        }
+
+        // ---- lectura remota ----
+        // Elige el lector que ya cubre esa posición; si no hay, crea uno (máximo 2 por archivo, se recicla el más antiguo).
+        RemoteReader PickReader(Node n, long off)
+        {
+            n.Readers.RemoveAll(r => r.Dead);
+            foreach (var r in n.Readers) if (r.Covers(off)) return r;
+            if (n.Readers.Count >= 2)
+            {
+                var old = n.Readers[0];
+                foreach (var r in n.Readers) if (r.LastUse < old.LastUse) old = r;
+                n.Readers.Remove(old);
+                old.Dispose();
+            }
+            var nr = new RemoteReader(dav, n.Path, n.Size, off);
+            n.Readers.Add(nr);
+            return nr;
+        }
+
+        static void DropReaders(Node n)
+        {
+            foreach (var r in n.Readers) r.Dispose();
+            n.Readers.Clear();
+        }
+
         // ---- contenido local ----
         void EnsureTemp(Node n)
         {
@@ -640,7 +967,7 @@ namespace SynoDrive
                 n.Size = n.Temp.Length;
             }
             n.Local = true;
-            n.RBuf = null; n.ROff = -1;
+            DropReaders(n);
         }
 
         void ResetStream(Node n)
@@ -664,12 +991,12 @@ namespace SynoDrive
             EnsureTemp(n);
             n.Temp.SetLength(0);
             n.Size = 0; n.Local = true; n.Dirty = true; n.Fresh = true;
-            n.RBuf = null; n.ROff = -1;
+            DropReaders(n);
             n.Modified = DateTime.UtcNow;
         }
 
         // Registra una escritura y envía al NAS lo que ya sea contiguo. Lanza DavException si falla la red.
-        void OnWritten(Node n, long off, long len)
+        void OnWritten(Node n, long off, long len, byte[] data)
         {
             if (n.Stream == Node.Up.Done) { n.Stream = Node.Up.Broken; return; } // reescritura tras completar: subir de nuevo al cerrar
             if (n.Stream == Node.Up.Broken) return;
@@ -698,9 +1025,15 @@ namespace SynoDrive
             // enviar lo contiguo desde el temporal
             if (n.Sent < n.Contig)
             {
-                var buf = new byte[1 << 20];
                 try
                 {
+                    // caso normal (escritura en orden): se envía directamente lo recibido, sin releer el temporal
+                    if (data != null && n.Sent == off && n.Contig == off + len)
+                    {
+                        n.Body.Write(data, 0, (int)len);
+                        n.Sent += len;
+                    }
+                    var buf = n.Sent < n.Contig ? (n.SendBuf ?? (n.SendBuf = new byte[1 << 20])) : null;
                     while (n.Sent < n.Contig)
                     {
                         n.Temp.Position = n.Sent;
@@ -919,7 +1252,7 @@ namespace SynoDrive
                 }
                 ResetStream(n);
                 if (n.Temp != null) { try { n.Temp.Dispose(); } catch { } n.Temp = null; }
-                n.RBuf = null;
+                DropReaders(n);
             }
         }
 
@@ -944,20 +1277,36 @@ namespace SynoDrive
                         done = (uint)k;
                         return STATUS_SUCCESS;
                     }
-                    // lectura remota con caché de bloques
-                    if (n.RBuf == null || off < n.ROff || off + len > n.ROff + n.RLen)
+                }
+                int fromPre = ReadPrefetched(n, (long)offset, buffer, length);
+                if (fromPre == 0) return STATUS_END_OF_FILE;
+                if (fromPre > 0) { done = (uint)fromPre; return STATUS_SUCCESS; }
+                // Lectura remota en streaming, fuera del bloqueo del archivo: varias lecturas pueden ir a la vez.
+                for (int attempt = 0; ; attempt++)
+                {
+                    RemoteReader rd;
+                    long off; int len;
+                    lock (n.Lock)
                     {
-                        int want = Math.Max(len, ReadChunk);
-                        if (n.RBuf == null || n.RBuf.Length < want) n.RBuf = new byte[want];
-                        n.ROff = off;
-                        n.RLen = dav.GetRange(n.Path, off, n.RBuf, (int)Math.Min(want, n.Size - off));
+                        off = (long)offset;
+                        if (off >= n.Size) return STATUS_END_OF_FILE;
+                        len = (int)Math.Min(length, n.Size - off);
+                        rd = PickReader(n, off);
                     }
-                    int avail = (int)Math.Min(len, n.ROff + n.RLen - off);
-                    if (avail <= 0) return STATUS_END_OF_FILE;
-                    Marshal.Copy(n.RBuf, (int)(off - n.ROff), buffer, avail);
-                    done = (uint)avail;
-                    n.Accessed = DateTime.UtcNow;
-                    return STATUS_SUCCESS;
+                    try
+                    {
+                        int got = rd.Read(off, buffer, len);
+                        if (got <= 0) return STATUS_END_OF_FILE;
+                        done = (uint)got;
+                        n.Accessed = DateTime.UtcNow;
+                        return STATUS_SUCCESS;
+                    }
+                    catch (DavException)
+                    {
+                        // conexión caída o lector retirado (p. ej. tras una pausa larga): se reabre una vez
+                        rd.Dispose();
+                        if (attempt >= 3) throw;
+                    }
                 }
             });
             bytesTransferred = done;
@@ -988,7 +1337,7 @@ namespace SynoDrive
                     if (off + len > n.Size) n.Size = off + len;
                     n.Dirty = true;
                     n.Modified = DateTime.UtcNow;
-                    OnWritten(n, off, len);
+                    OnWritten(n, off, len, b);
                     done = (uint)len;
                     fi = Info(n);
                     return STATUS_SUCCESS;
@@ -1074,7 +1423,7 @@ namespace SynoDrive
         {
             var n = (Node)fileNode;
             if (!n.IsDir) return STATUS_SUCCESS;
-            return Run(() => List(n.Path, true).Count == 0 ? STATUS_SUCCESS : STATUS_DIRECTORY_NOT_EMPTY);
+            return Run(() => List(n.Path, 0).Count == 0 ? STATUS_SUCCESS : STATUS_DIRECTORY_NOT_EMPTY);
         }
 
         public override int Rename(object fileNode, object fileDesc, string fileName, string newFileName, bool replaceIfExists)
@@ -1125,12 +1474,17 @@ namespace SynoDrive
         {
             var h = (Handle)fileDesc;
             var n = h.N;
+            if (context == null && marker != null && h.Dir != null)
+            {
+                // continuación de una enumeración en curso: se reutiliza la lista ya ordenada (búsqueda binaria del punto)
+                context = After(h.Dir, marker, n.Path != "\\" ? 2 : 0);
+            }
             if (context == null)
             {
                 var entries = new List<KeyValuePair<string, FileInfo>>();
                 try
                 {
-                    var d = List(n.Path, h.Dir == null && marker == null);
+                    var d = List(n.Path, EnumAge);
                     var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     foreach (var e in d.Values) { entries.Add(new KeyValuePair<string, FileInfo>(e.Name, Info(e))); names.Add(e.Name); }
                     lock (sync)
@@ -1154,11 +1508,7 @@ namespace SynoDrive
                 }
                 h.Dir = entries;
                 int start = 0;
-                if (marker != null)
-                {
-                    start = entries.FindIndex(x => string.Compare(x.Key, marker, StringComparison.OrdinalIgnoreCase) > 0 && x.Key != "." && x.Key != "..");
-                    if (start < 0) start = entries.Count;
-                }
+                if (marker != null) start = After(entries, marker, n.Path != "\\" ? 2 : 0);
                 context = start;
             }
             int i = (int)context;
@@ -1171,6 +1521,19 @@ namespace SynoDrive
             }
             fileName = null; fileInfo = new FileInfo();
             return false;
+        }
+
+        // Índice de la primera entrada posterior a marker. Las "dots" primeras entradas son "." y "..".
+        static int After(List<KeyValuePair<string, FileInfo>> list, string marker, int dots)
+        {
+            if (dots == 2) { if (marker == ".") return 1; if (marker == "..") return 2; }
+            int lo = dots, hi = list.Count;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) / 2;
+                if (string.Compare(list[mid].Key, marker, StringComparison.OrdinalIgnoreCase) <= 0) lo = mid + 1; else hi = mid;
+            }
+            return lo;
         }
     }
 

@@ -70,6 +70,31 @@ try {
     Check "Editar archivo existente" (([IO.File]::ReadAllText("$srv\doc.dat")).EndsWith("FIN")) ""
     Remove-Item "$Drive\doc.dat"
 
+    # 7) Precarga de archivos pequeños: leer varios seguidos activa la descarga anticipada de los siguientes.
+    #    Tras modificar uno ya precargado, hay que leer el contenido NUEVO, nunca el de la precarga.
+    New-Item -ItemType Directory "$Drive\serie" | Out-Null
+    1..12 | ForEach-Object { [IO.File]::WriteAllText("$Drive\serie\f$_.txt", "contenido original $_ ") }
+    Start-Sleep -Seconds 4   # deja caducar el listado para que los siguientes accesos partan del servidor
+    $leidos = 1..5 | ForEach-Object { [IO.File]::ReadAllText("$Drive\serie\f$_.txt") }
+    Start-Sleep -Milliseconds 800   # tiempo para que se precarguen f6..f11
+    [IO.File]::WriteAllText("$Drive\serie\f7.txt", "CONTENIDO CAMBIADO 7 ")   # mismo tamaño que el original
+    $todo = 1..12 | ForEach-Object { [IO.File]::ReadAllText("$Drive\serie\f$_.txt") }
+    $esperado = 1..12 | ForEach-Object { if ($_ -eq 7) { "CONTENIDO CAMBIADO 7 " } else { "contenido original $_ " } }
+    Check "Lectura seguida de archivos pequeños correcta" (($leidos -join '|') -eq ((1..5 | ForEach-Object { "contenido original $_ " }) -join '|')) ""
+    Check "Precarga: nunca devuelve contenido antiguo" (($todo -join '|') -eq ($esperado -join '|')) "f7 = $($todo[6])"
+    Remove-Item "$Drive\serie" -Recurse
+
+    # 8) Lecturas simultáneas y con saltos sobre un archivo grande (varios lectores a la vez)
+    [IO.File]::Copy($big, "$Drive\saltos.bin", $true)
+    $jobs = 1..4 | ForEach-Object { Start-Job { param($d, $ref, $seed)
+        $a = [IO.File]::OpenRead($d); $b = [IO.File]::OpenRead($ref); $x = New-Object byte[] 200000; $y = New-Object byte[] 200000; $r = New-Object Random $seed; $ok = $true
+        1..40 | ForEach-Object { $p = $r.Next(0, 20MB - 200000); $a.Position = $p; $b.Position = $p; $k = 0; while ($k -lt $x.Length) { $n = $a.Read($x, $k, $x.Length - $k); if ($n -le 0) { break }; $k += $n }; [void]$b.Read($y, 0, $y.Length)
+            if ([Convert]::ToBase64String($x) -ne [Convert]::ToBase64String($y)) { $ok = $false } }
+        $a.Close(); $b.Close(); $ok } -ArgumentList "$Drive\saltos.bin", $big, $_ }
+    $oks = $jobs | Receive-Job -Wait; $jobs | Remove-Job
+    Check "Lecturas simultáneas con saltos correctas" (($oks | Where-Object { $_ -ne $true }).Count -eq 0 -and $oks.Count -eq 4) "$($oks -join ',')"
+    Remove-Item "$Drive\saltos.bin"
+
     # 6) Archivo vacío
     New-Item -ItemType File "$Drive\vacio.txt" | Out-Null
     Check "Crear archivo vacío" ((Test-Path "$srv\vacio.txt") -and (Get-Item "$srv\vacio.txt").Length -eq 0) ""

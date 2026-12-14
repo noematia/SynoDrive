@@ -19,8 +19,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Monta el WebDAV de un Synology como unidad de Windows")]
 [assembly: AssemblyProduct("SynoDrive")]
 [assembly: AssemblyCopyright("Licencia MIT")]
-[assembly: AssemblyVersion("3.2.1.0")]
-[assembly: AssemblyFileVersion("3.2.1.0")]
+[assembly: AssemblyVersion("3.3.0.0")]
+[assembly: AssemblyFileVersion("3.3.0.0")]
 
 namespace SynoDrive
 {
